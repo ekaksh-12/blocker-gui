@@ -1,0 +1,434 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager};
+
+// ---------------------------------------------------------------------------
+// State model — kept in sync with desktop/ui/app.js
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    focus: u32,
+    short_break: u32,
+    long_break: u32,
+    sessions_until_long: u32,
+    auto_block: bool,
+    auto_start: bool,
+    notifications: bool,
+    autostart: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            focus: 25,
+            short_break: 5,
+            long_break: 15,
+            sessions_until_long: 4,
+            auto_block: true,
+            auto_start: false,
+            notifications: true,
+            autostart: false,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct Schedule {
+    id: String,
+    name: String,
+    days: Vec<u32>,
+    start: String,
+    end: String,
+    enabled: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct Session {
+    ts: i64,
+    minutes: u32,
+    phase: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase", default)]
+struct AppState {
+    sites: Vec<String>,
+    settings: Settings,
+    schedules: Vec<Schedule>,
+    history: Vec<Session>,
+    cycle: u32,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            sites: Vec::new(),
+            settings: Settings::default(),
+            schedules: Vec::new(),
+            history: Vec::new(),
+            cycle: 0,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BlockStatus {
+    active: bool,
+    remaining: u64,
+    elevated_ready: bool,
+}
+
+// ---------------------------------------------------------------------------
+// State persistence
+// ---------------------------------------------------------------------------
+
+fn state_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?;
+    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    Ok(dir.join("state.json"))
+}
+
+#[tauri::command]
+fn load_state(app: AppHandle) -> Result<AppState, String> {
+    let path = state_path(&app)?;
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(serde_json::from_str(&raw).unwrap_or_default()),
+        Err(_) => Ok(AppState::default()),
+    }
+}
+
+#[tauri::command]
+fn save_state(app: AppHandle, state: AppState) -> Result<(), String> {
+    let path = state_path(&app)?;
+    let raw = serde_json::to_string_pretty(&state).map_err(|error| error.to_string())?;
+    fs::write(path, raw).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn block_status() -> BlockStatus {
+    let remaining = blocker::remaining_seconds().unwrap_or(0);
+    let active = remaining > 0 && blocker::hosts::is_blocked();
+    BlockStatus {
+        active,
+        remaining: if active { remaining } else { 0 },
+        elevated_ready: elevation_available(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Privileged operations
+// ---------------------------------------------------------------------------
+
+fn temp_domains_file(sites: &[String]) -> Result<PathBuf, String> {
+    let mut path = std::env::temp_dir();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    path.push(format!("blocker-sites-{}-{}.txt", std::process::id(), stamp));
+    fs::write(&path, sites.join("\n")).map_err(|error| error.to_string())?;
+    Ok(path)
+}
+
+fn wait_until(expected_active: bool) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        if blocker::hosts::is_blocked() == expected_active {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(if expected_active {
+                "The block did not take effect. Your account needs permission to edit the hosts file."
+                    .to_string()
+            } else {
+                "The block is still active.".to_string()
+            });
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn elevation_available() -> bool {
+    which("pkexec").is_some() || which("sudo").is_some()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn elevation_available() -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn which(binary: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(binary))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn elevate(args: &[String]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+
+    if which("pkexec").is_some() {
+        let status = std::process::Command::new("pkexec")
+            .arg(&exe)
+            .arg("--elevated")
+            .args(args)
+            .status()
+            .map_err(|error| error.to_string())?;
+        if status.success() {
+            return Ok(());
+        }
+        if let Some(code) = status.code() {
+            if code == 126 || code == 127 {
+                return Err("Authorization was cancelled.".to_string());
+            }
+        }
+    }
+
+    let status = std::process::Command::new("sudo")
+        .arg("-n")
+        .arg(&exe)
+        .arg("--elevated")
+        .args(args)
+        .status()
+        .map_err(|error| error.to_string())?;
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Administrator approval is required to edit the hosts file.".to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn elevate(args: &[String]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let mut parts = vec![shell_quote(&exe.to_string_lossy())];
+    for arg in args {
+        parts.push(shell_quote(arg));
+    }
+    let script = format!(
+        "do shell script \"{}\" with administrator privileges",
+        parts.join(" ")
+    );
+    let status = std::process::Command::new("osascript")
+        .args(["-e", &script])
+        .status()
+        .map_err(|error| error.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Administrator approval was cancelled.".to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(target_os = "windows")]
+fn elevate(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|arg| arg.contains('"')) {
+        return Err("Unexpected character in the elevation request.".to_string());
+    }
+
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let mut parameters = String::from("--elevated");
+    for arg in args {
+        parameters.push_str(&format!(" \"{}\"", arg));
+    }
+
+    let wide = |value: &str| -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        std::ffi::OsStr::new(value)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+
+    let verb = wide("runas");
+    let file = wide(&exe.to_string_lossy());
+    let params = wide(&parameters);
+    let result = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            1,
+        )
+    };
+
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err("Administrator approval was cancelled.".to_string())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn elevate(_args: &[String]) -> Result<(), String> {
+    Err("Editing the hosts file is not supported on this platform.".to_string())
+}
+
+#[tauri::command]
+async fn apply_block(seconds: u64, sites: Vec<String>) -> Result<(), String> {
+    if seconds == 0 {
+        return Err("Pick a block length first.".to_string());
+    }
+    if sites.is_empty() {
+        return Err("Add at least one site before blocking.".to_string());
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let file = temp_domains_file(&sites)?;
+        let result = elevate(&[
+            "apply".to_string(),
+            seconds.to_string(),
+            file.to_string_lossy().into_owned(),
+        ]);
+        let _ = fs::remove_file(&file);
+        result?;
+        wait_until(true)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn clear_block() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        elevate(&["clear".to_string()])?;
+        wait_until(false)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+// ---------------------------------------------------------------------------
+// Notifications and autostart
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn notify(app: AppHandle, title: String, body: String) {
+    use tauri_plugin_notification::NotificationExt;
+    let _ = app
+        .notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show();
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let manager = app.autolaunch();
+    if enabled {
+        manager.enable()
+    } else {
+        manager.disable()
+    }
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn autostart_enabled(app: AppHandle) -> bool {
+    use tauri_plugin_autostart::ManagerExt;
+    app.autolaunch().is_enabled().unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+/// Runs inside the elevated helper process (re-launched by pkexec / osascript /
+/// UAC) and never starts the GUI.
+fn run_elevated_helper(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        Some("apply") => {
+            let seconds = args
+                .get(1)
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            let domains = args
+                .get(2)
+                .and_then(|path| fs::read_to_string(path).ok())
+                .unwrap_or_default();
+            let domains: Vec<String> = domains
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect();
+
+            match blocker::arm_block(seconds, &domains) {
+                Ok(()) => {
+                    let exe = blocker::current_exe();
+                    let _ = blocker::spawn_detached(&exe, &["--elevated", "wait"]);
+                    0
+                }
+                Err(error) => {
+                    eprintln!("Could not arm the block: {error}");
+                    1
+                }
+            }
+        }
+        Some("clear") => match blocker::disarm_block() {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("Could not clear the block: {error}");
+                1
+            }
+        },
+        Some("wait") => {
+            blocker::wait_unlock();
+            0
+        }
+        _ => 2,
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--elevated") {
+        std::process::exit(run_elevated_helper(&args[2..]));
+    }
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .invoke_handler(tauri::generate_handler![
+            load_state,
+            save_state,
+            block_status,
+            apply_block,
+            clear_block,
+            notify,
+            set_autostart,
+            autostart_enabled
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Blocker");
+}

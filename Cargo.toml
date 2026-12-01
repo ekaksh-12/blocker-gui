@@ -1,0 +1,27 @@
+[package]
+name = "blocker"
+version = "0.2.0"
+edition = "2024"
+description = "Block distracting sites by editing the system hosts file"
+license = "MIT"
+repository = "https://github.com/ekaksh/blocker"
+readme = "README.md"
+
+[lib]
+name = "blocker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "blocker"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29.0"
+rustls = "0.23.46"
+rustls-pemfile = "2.2.0"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

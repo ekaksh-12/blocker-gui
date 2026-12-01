@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Core window permissions for the Blocker desktop app",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

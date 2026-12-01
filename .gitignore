@@ -1,0 +1,18 @@
+# Rust
+target/
+**/target/
+
+# Tauri
+desktop/src-tauri/gen/
+
+# OS noise
+.DS_Store
+Thumbs.db
+
+# Editors
+.vscode/
+.idea/
+
+# Local scratch
+*.log
+scratch*

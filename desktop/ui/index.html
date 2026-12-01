@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Blocker</title>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">B</div>
+      <div class="brand-text">
+        <strong>Blocker</strong>
+        <small>Focus, on purpose</small>
+      </div>
+    </div>
+
+    <nav class="nav">
+      <button class="nav-item is-active" data-view="focus">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2"/><path d="M9 2h6"/></svg>
+        Focus
+      </button>
+      <button class="nav-item" data-view="schedules">
+        <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M8 3v4M16 3v4M3 11h18"/></svg>
+        Schedules
+      </button>
+      <button class="nav-item" data-view="sites">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 2.5 15.4 0 18M12 3c-2.5 2.6-2.5 15.4 0 18"/></svg>
+        Sites
+      </button>
+      <button class="nav-item" data-view="progress">
+        <svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
+        Progress
+      </button>
+      <button class="nav-item" data-view="settings">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2 2 2 0 1 1-4 0 1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.7 1.7 0 0 0 3 15a2 2 0 1 1 0-4 1.7 1.7 0 0 0 1.5-2.6l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.7 1.7 0 0 0 10 4.6a2 2 0 1 1 4 0A1.7 1.7 0 0 0 16.6 6l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.7 1.7 0 0 0 21 11a2 2 0 1 1 0 4z"/></svg>
+        Settings
+      </button>
+    </nav>
+
+    <div class="sidebar-status" id="sidebarStatus">
+      <span class="status-dot" id="statusDot"></span>
+      <div>
+        <strong id="statusTitle">Not blocking</strong>
+        <small id="statusSub">0 sites ready</small>
+      </div>
+    </div>
+  </aside>
+
+  <main class="content">
+    <div class="banner" id="setupBanner" hidden>
+      <div>
+        <strong>Administrator access needed</strong>
+        <p id="setupText">Blocker edits your system hosts file, so each block asks for your password once.</p>
+      </div>
+      <button class="btn btn-small" id="setupDismiss">Got it</button>
+    </div>
+
+    <!-- FOCUS -->
+    <section class="view is-active" id="view-focus">
+      <header class="view-head">
+        <h1>Focus</h1>
+        <p>One pomodoro at a time. Your list is blocked while the timer runs.</p>
+      </header>
+
+      <div class="focus-grid">
+        <div class="card timer-card">
+          <span class="phase-pill" id="phasePill">Focus</span>
+
+          <div class="ring-wrap">
+            <svg class="ring" viewBox="0 0 280 280" aria-hidden="true">
+              <circle class="ring-track" cx="140" cy="140" r="124" />
+              <circle class="ring-progress" id="ringProgress" cx="140" cy="140" r="124" />
+            </svg>
+            <div class="ring-center">
+              <div class="timer-text" id="timerText">25:00</div>
+              <div class="timer-sub" id="timerSub">ready</div>
+            </div>
+          </div>
+
+          <div class="dots" id="dots"></div>
+
+          <div class="timer-actions">
+            <button class="btn btn-primary" id="startBtn">Start focus</button>
+            <button class="btn" id="resetBtn">Reset</button>
+            <button class="btn" id="skipBtn">Skip</button>
+          </div>
+
+          <div class="presets" id="presets">
+            <button class="preset" data-focus="25" data-break="5">25 / 5</button>
+            <button class="preset" data-focus="50" data-break="10">50 / 10</button>
+            <button class="preset" data-focus="90" data-break="15">90 / 15</button>
+          </div>
+        </div>
+
+        <div class="side-col">
+          <div class="card">
+            <h2>Block right now</h2>
+            <p class="note">Blocks everything on your sites list, even with no timer running.</p>
+            <div class="chips" id="chips">
+              <button class="chip" data-min="15">15m</button>
+              <button class="chip" data-min="30">30m</button>
+              <button class="chip" data-min="45">45m</button>
+              <button class="chip" data-min="60">1h</button>
+              <button class="chip" data-min="90">90m</button>
+              <button class="chip" data-min="120">2h</button>
+            </div>
+            <div class="block-line">
+              <span id="blockSummary">Not blocking</span>
+              <button class="btn btn-ghost btn-small" id="stopBlockBtn" disabled>Stop</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>Behaviour</h2>
+            <label class="switch">
+              <input type="checkbox" id="autoBlock" />
+              <span class="track"></span>
+              <span class="switch-label">Block while focusing</span>
+            </label>
+            <label class="switch">
+              <input type="checkbox" id="autoStart" />
+              <span class="track"></span>
+              <span class="switch-label">Auto-start next phase</span>
+            </label>
+            <label class="switch">
+              <input type="checkbox" id="notifications" />
+              <span class="track"></span>
+              <span class="switch-label">Desktop notifications</span>
+            </label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SCHEDULES -->
+    <section class="view" id="view-schedules">
+      <header class="view-head">
+        <h1>Schedules</h1>
+        <p>Recurring windows where your sites stay blocked, whatever the timer is doing.</p>
+        <button class="btn btn-primary" id="addScheduleBtn">New schedule</button>
+      </header>
+      <div class="list" id="scheduleList"></div>
+    </section>
+
+    <!-- SITES -->
+    <section class="view" id="view-sites">
+      <header class="view-head">
+        <h1>Sites</h1>
+        <p>Everything here redirects to a local focus page while a block is active.</p>
+      </header>
+
+      <div class="card">
+        <form class="add-row" id="addSiteForm">
+          <input type="text" id="siteInput" placeholder="instagram.com or https://youtube.com/feed" spellcheck="false" />
+          <button class="btn btn-primary" type="submit">Add site</button>
+        </form>
+        <div class="packs">
+          <span class="note">Add a pack:</span>
+          <button class="chip" data-pack="social">Social</button>
+          <button class="chip" data-pack="video">Video</button>
+          <button class="chip" data-pack="chat">Chat</button>
+          <button class="chip" data-pack="shopping">Shopping</button>
+          <button class="chip" data-pack="news">News</button>
+        </div>
+      </div>
+
+      <div class="card list-card">
+        <div class="list-toolbar">
+          <input type="search" id="siteFilter" placeholder="Filter sites" />
+          <span class="count" id="siteCount">0 sites</span>
+        </div>
+        <div class="list" id="siteList"></div>
+      </div>
+    </section>
+
+    <!-- PROGRESS -->
+    <section class="view" id="view-progress">
+      <header class="view-head">
+        <h1>Progress</h1>
+        <p>Focus sessions recorded by this app.</p>
+      </header>
+
+      <div class="stat-row">
+        <div class="card stat"><span class="stat-value" id="todayTotal">0m</span><span class="stat-label">Today</span></div>
+        <div class="card stat"><span class="stat-value" id="weekTotal">0m</span><span class="stat-label">This week</span></div>
+        <div class="card stat"><span class="stat-value" id="streakValue">0</span><span class="stat-label">Day streak</span></div>
+        <div class="card stat"><span class="stat-value" id="sessionCount">0</span><span class="stat-label">Sessions</span></div>
+      </div>
+
+      <div class="card">
+        <h2>Last 7 days</h2>
+        <div class="chart" id="chart"></div>
+      </div>
+
+      <div class="card">
+        <h2>Recent sessions</h2>
+        <div class="list" id="recentList"></div>
+      </div>
+    </section>
+
+    <!-- SETTINGS -->
+    <section class="view" id="view-settings">
+      <header class="view-head">
+        <h1>Settings</h1>
+        <p>Durations, startup behaviour and the privileged helper.</p>
+      </header>
+
+      <div class="card">
+        <h2>Timer</h2>
+        <div class="field-grid">
+          <label class="field"><span>Focus minutes</span><input type="number" id="cfgFocus" min="1" max="240" /></label>
+          <label class="field"><span>Short break</span><input type="number" id="cfgBreak" min="1" max="120" /></label>
+          <label class="field"><span>Long break</span><input type="number" id="cfgLong" min="1" max="120" /></label>
+          <label class="field"><span>Sessions until long break</span><input type="number" id="cfgSessions" min="2" max="12" /></label>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Startup</h2>
+        <label class="switch">
+          <input type="checkbox" id="cfgAutostart" />
+          <span class="track"></span>
+          <span class="switch-label">Launch Blocker at login</span>
+        </label>
+        <p class="note">Schedules only fire while Blocker is running.</p>
+      </div>
+
+      <div class="card">
+        <h2>Hosts file</h2>
+        <p class="note" id="helperText">Checking…</p>
+        <div class="row">
+          <button class="btn btn-small" id="testElevation">Test permissions</button>
+          <button class="btn btn-ghost btn-small" id="openDataFolder">Show data folder</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Data</h2>
+        <p class="note" id="dataSummary">No sessions recorded yet.</p>
+        <button class="btn btn-danger btn-small" id="clearHistory">Clear history</button>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- Schedule dialog -->
+<div class="backdrop" id="scheduleDialog" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialogTitle">
+    <h2 id="dialogTitle">New schedule</h2>
+
+    <label class="field"><span>Name</span><input type="text" id="schedName" placeholder="Deep work" /></label>
+
+    <div class="field">
+      <span>Days</span>
+      <div class="day-row" id="dayRow">
+        <button type="button" class="day" data-day="0">Mon</button>
+        <button type="button" class="day" data-day="1">Tue</button>
+        <button type="button" class="day" data-day="2">Wed</button>
+        <button type="button" class="day" data-day="3">Thu</button>
+        <button type="button" class="day" data-day="4">Fri</button>
+        <button type="button" class="day" data-day="5">Sat</button>
+        <button type="button" class="day" data-day="6">Sun</button>
+      </div>
+    </div>
+
+    <div class="field-grid">
+      <label class="field"><span>From</span><input type="time" id="schedStart" value="09:00" /></label>
+      <label class="field"><span>To</span><input type="time" id="schedEnd" value="17:00" /></label>
+    </div>
+    <p class="note">A window that ends before it starts runs past midnight.</p>
+
+    <div class="dialog-actions">
+      <button class="btn btn-ghost" id="schedDelete" hidden>Delete</button>
+      <span class="spacer"></span>
+      <button class="btn" id="schedCancel">Cancel</button>
+      <button class="btn btn-primary" id="schedSave">Save</button>
+    </div>
+  </div>
+</div>
+
+<div class="toasts" id="toasts"></div>
+<script src="app.js"></script>
+</body>
+</html>

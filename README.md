@@ -1,0 +1,147 @@
+<div align="center">
+  <img src="desktop/icons/icon.png" width="92" alt="Blocker icon" />
+  <h1>Blocker</h1>
+  <p>
+    A pomodoro timer, recurring focus windows and a managed site list — all backed by your
+    system hosts file. Windows, macOS and Linux from one codebase.
+  </p>
+</div>
+
+<p align="center">
+  <a href="../../actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/ekaksh/blocker/ci.yml?branch=main&label=CI" /></a>
+  <a href="../../releases"><img alt="Release" src="https://img.shields.io/github/v/release/ekaksh/blocker?label=release" /></a>
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg" />
+  <img alt="Built with Rust" src="https://img.shields.io/badge/rust-2024%20edition-orange" />
+</p>
+
+---
+
+## What it does
+
+Blocker writes a clearly marked section into your hosts file so every site on your list resolves
+to `127.0.0.1` while a block is running. Unlike a browser extension it applies to *every* browser,
+and to apps that use the system resolver.
+
+- **Pomodoro timer** — focus/break cycles with presets, session dots, auto-start and one-click
+  blocking while the timer runs.
+- **Schedules** — recurring windows such as *Mon–Fri 09:00–17:00* or *22:30–07:00* (windows that
+  end before they start run past midnight).
+- **Site management** — paste any URL and Blocker normalises it, or add a whole pack (social,
+  video, chat, shopping, news) in one go.
+- **Progress** — daily/weekly totals, a seven-day chart, streaks and recent sessions.
+- **A focus page** — blocked requests land on a local page with a live countdown instead of a
+  connection error.
+- **Emergency escape hatch** — the CLI keeps the original 10,000-keystroke unblock.
+
+## Download
+
+Grab the file for your platform from the [latest release](../../releases/latest). Every tag builds
+all three on GitHub Actions:
+
+| Platform | Artifact | Notes |
+| --- | --- | --- |
+| Windows 10/11 | `Blocker_*_x64-setup.exe` | NSIS installer. Approve the UAC prompt when a block starts. |
+| Linux | `Blocker_*_amd64.AppImage` | `chmod +x` and run. A `.deb` is published alongside it. |
+| macOS 10.15+ | `Blocker_*_universal.dmg` | Universal (Apple Silicon + Intel). Approve the admin prompt when a block starts. |
+
+The workflow targets are `ubuntu-22.04`, `windows-latest` and `macos-latest`; see
+[`.github/workflows/release.yml`](.github/workflows/release.yml).
+
+## How a block works
+
+1. The UI asks for a length (timer, schedule window or a quick chip).
+2. The privileged helper — `pkexec` on Linux, `osascript … with administrator privileges` on
+   macOS, `ShellExecuteW("runas")` on Windows — re-launches the app in a headless helper mode.
+3. The helper writes `/etc/blocker/unlock_at` (or `C:\ProgramData\Blocker\unlock_at`), rewrites
+   the marked hosts section, and starts a detached watcher.
+4. The watcher lifts the block at the wall-clock unlock time even if you quit the app, and the UI
+   also self-heals if it notices an expired block.
+
+Only the marked region is touched:
+
+```
+# BLOCKER START
+127.0.0.1 youtube.com
+127.0.0.1 www.youtube.com
+# BLOCKER END
+```
+
+On Linux and macOS the hosts file is also set read-only (`0444`) while a block runs. Windows has
+no equivalent bit, so there it is left as-is.
+
+## The app
+
+| View | What lives there |
+| --- | --- |
+| **Focus** | Ring timer, presets (25/5, 50/10, 90/15), session dots, timer controls, quick blocks (15m–2h), "Stop" with an explicit confirmation, behaviour switches. |
+| **Schedules** | Recurring windows with day toggles and a *blocking now* badge. Stopping a block by hand suppresses that window until it ends. |
+| **Sites** | Add/edit/remove domains, filter, packs. |
+| **Progress** | Today, this week, streak, session count, seven-day chart, recent sessions. |
+| **Settings** | Durations, launch at login, permission test, data reset. |
+
+Keyboard: <kbd>Space</kbd> start/pause, <kbd>1</kbd>–<kbd>5</kbd> switch views, <kbd>Esc</kbd>
+close a dialog.
+
+## Command line
+
+The CLI still ships and works without the GUI:
+
+```bash
+sudo blocker add youtube.com     # add a domain to the block list
+blocker list                     # show the list
+sudo blocker block 30 min        # block everything on the list for 30 minutes
+blocker status                   # time left on the current block
+sudo blocker unblock             # 10,000 keystrokes to lift it early
+```
+
+`blocker block 2 hour` also works, and `sudo blocker remove youtube.com` removes a domain.
+
+## Build from source
+
+Requirements: Rust (2024 edition), and for the desktop shell the [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/)
+(WebKitGTK 4.1 + GTK 3 on Linux, WebView2 on Windows, Xcode CLT on macOS).
+
+```bash
+# CLI only
+cargo build --release
+./target/release/blocker --help
+
+# Desktop app (dev)
+cd desktop/src-tauri
+cargo tauri dev
+
+# Desktop app + installers for the current platform
+cargo tauri build
+# bundles land in desktop/src-tauri/target/release/bundle/
+```
+
+`cargo tauri` comes from `cargo install tauri-cli --version "^2"`, or use
+`npx @tauri-apps/cli@^2`.
+
+### Layout
+
+```
+src/                 core: hosts editing, block lifecycle, focus-page server, CLI
+desktop/ui/          the UI (plain HTML/CSS/JS, no bundler)
+desktop/src-tauri/   Tauri shell: state, elevation, notifications, autostart
+tests/               domain normalisation tests
+.github/workflows/   CI and the multi-platform release
+```
+
+## Platform notes
+
+- **Windows** — the hosts file needs administrator rights, so every block start shows a UAC prompt.
+  Installations are per-machine because the app edits a machine-wide file.
+- **macOS** — Gatekeeper may ask you to confirm the app the first time. Blocking raises the standard
+  admin dialog.
+- **Linux** — elevation uses `pkexec`; a polkit agent must be running (any desktop environment has
+  one). Passwordless `sudo` is used as a fallback.
+- **The focus page** needs `openssl` to mint a local certificate and permission to bind ports 80/443.
+  When either is unavailable the block still works, blocked requests just fail to connect as before.
+- **Schedules only fire while the app is running** — enable *Launch at login* in Settings.
+
+## License
+
+MIT. This project is a fork of [Lmpkessels/blocker](https://github.com/Lmpkessels/blocker) by Luuk
+Kessels — the original CLI, hosts-writing approach and block page come from there. See
+[LICENSE](LICENSE).

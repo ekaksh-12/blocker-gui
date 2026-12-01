@@ -1,0 +1,872 @@
+/* Blocker desktop — UI logic.
+   All privileged work happens in Rust; this file only renders and decides. */
+
+const invoke = window.__TAURI__ ? window.__TAURI__.core.invoke : async () => { throw new Error("Tauri bridge unavailable"); };
+
+const DEFAULT_SETTINGS = {
+  focus: 25,
+  shortBreak: 5,
+  longBreak: 15,
+  sessionsUntilLong: 4,
+  autoBlock: true,
+  autoStart: false,
+  notifications: true,
+  autostart: false,
+};
+
+const PACKS = {
+  social: ["instagram.com", "facebook.com", "x.com", "twitter.com", "snapchat.com", "threads.net", "pinterest.com"],
+  video: ["youtube.com", "netflix.com", "twitch.tv", "primevideo.com", "disneyplus.com", "hotstar.com"],
+  chat: ["discord.com", "reddit.com", "t.me", "whatsapp.com", "messenger.com"],
+  shopping: ["amazon.com", "flipkart.com", "ebay.com", "aliexpress.com", "myntra.com"],
+  news: ["news.google.com", "cnn.com", "bbc.com", "ndtv.com"],
+};
+
+const DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+const state = {
+  sites: [],
+  settings: { ...DEFAULT_SETTINGS },
+  schedules: [],
+  history: [],
+  cycle: 0,
+};
+
+const timer = {
+  phase: "focus",
+  running: false,
+  remaining: 25 * 60,
+  total: 25 * 60,
+  deadline: 0,
+};
+
+const block = { active: false, remaining: 0, ready: true };
+
+const appliedWindows = new Set();
+const stoppedWindows = new Set();
+
+let saveHandle = null;
+let editingSchedule = null;
+let dialogDays = new Set([0, 1, 2, 3, 4]);
+
+const $ = (id) => document.getElementById(id);
+
+/* ------------------------------------------------------------------ helpers */
+
+function normalizeDomain(raw) {
+  let value = String(raw || "").trim().toLowerCase();
+  if (!value) return null;
+  value = value.replace(/^https?:\/\//, "");
+  value = value.split("/")[0].split(":")[0];
+  value = value.replace(/^www\./, "");
+  if (value.length < 4 || !value.includes(".") || value.startsWith(".") || value.endsWith(".")) return null;
+  if (value.includes("..") || !/^[a-z0-9.-]+$/.test(value)) return null;
+  return value;
+}
+
+function formatClock(totalSeconds) {
+  const seconds = Math.max(0, Math.round(totalSeconds));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const rest = seconds % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return hours > 0 ? `${hours}:${pad(minutes)}:${pad(rest)}` : `${pad(minutes)}:${pad(rest)}`;
+}
+
+function formatMinutes(minutes) {
+  const value = Math.round(minutes);
+  if (value < 60) return `${value}m`;
+  const hours = Math.floor(value / 60);
+  const rest = value % 60;
+  return rest ? `${hours}h ${rest}m` : `${hours}h`;
+}
+
+function startOfToday() {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+}
+
+function toast(message, isError = false) {
+  const node = document.createElement("div");
+  node.className = "toast" + (isError ? " is-error" : "");
+  node.textContent = message;
+  $("toasts").appendChild(node);
+  setTimeout(() => node.remove(), 4200);
+}
+
+function save() {
+  clearTimeout(saveHandle);
+  saveHandle = setTimeout(() => {
+    invoke("save_state", { state }).catch(() => {});
+  }, 250);
+}
+
+function phaseDuration(phase) {
+  const s = state.settings;
+  if (phase === "focus") return Math.max(1, s.focus) * 60;
+  if (phase === "longBreak") return Math.max(1, s.longBreak) * 60;
+  return Math.max(1, s.shortBreak) * 60;
+}
+
+function phaseLabel(phase) {
+  if (phase === "focus") return "Focus";
+  if (phase === "longBreak") return "Long break";
+  return "Break";
+}
+
+/* ------------------------------------------------------------------- views */
+
+function setView(name) {
+  document.querySelectorAll(".nav-item").forEach((item) => {
+    item.classList.toggle("is-active", item.dataset.view === name);
+  });
+  document.querySelectorAll(".view").forEach((view) => {
+    view.classList.toggle("is-active", view.id === `view-${name}`);
+  });
+}
+
+/* ------------------------------------------------------------------- timer */
+
+function renderTimer() {
+  const label = phaseLabel(timer.phase);
+  $("phasePill").textContent = label;
+  $("phasePill").classList.toggle("is-break", timer.phase !== "focus");
+  $("timerText").textContent = formatClock(timer.remaining);
+  $("timerSub").textContent = timer.running ? (timer.phase === "focus" ? "focusing" : "resting") : "ready";
+
+  const progress = timer.total > 0 ? 1 - timer.remaining / timer.total : 0;
+  const circumference = 2 * Math.PI * 124;
+  const ring = $("ringProgress");
+  ring.style.strokeDashoffset = String(circumference * (1 - progress));
+  ring.classList.toggle("is-break", timer.phase !== "focus");
+
+  $("startBtn").textContent = timer.running
+    ? "Pause"
+    : timer.phase === "focus"
+      ? (timer.remaining < timer.total ? "Resume focus" : "Start focus")
+      : "Start break";
+
+  renderDots();
+}
+
+function renderDots() {
+  const needed = Math.max(1, state.settings.sessionsUntilLong);
+  const done = state.cycle % needed;
+  const container = $("dots");
+  const signature = `${needed}:${done}`;
+  if (container.dataset.signature === signature) return;
+  container.dataset.signature = signature;
+  container.innerHTML = "";
+  for (let i = 0; i < needed; i += 1) {
+    const dot = document.createElement("span");
+    dot.className = "dot" + (i < done ? " is-done" : "");
+    container.appendChild(dot);
+  }
+}
+
+function startTimer() {
+  if (timer.running) {
+    timer.running = false;
+    timer.remaining = Math.max(0, Math.round((timer.deadline - Date.now()) / 1000));
+    renderTimer();
+    return;
+  }
+
+  if (timer.remaining <= 0) timer.remaining = phaseDuration(timer.phase);
+  timer.deadline = Date.now() + timer.remaining * 1000;
+  timer.running = true;
+
+  if (timer.phase === "focus" && state.settings.autoBlock) {
+    blockFor(timer.remaining).catch(() => {});
+  }
+  renderTimer();
+}
+
+function resetTimer() {
+  timer.running = false;
+  timer.total = phaseDuration(timer.phase);
+  timer.remaining = timer.total;
+  renderTimer();
+}
+
+function skipPhase() {
+  timer.running = false;
+  advance(false);
+  renderTimer();
+}
+
+function tick() {
+  if (!timer.running) return;
+  const remaining = Math.round((timer.deadline - Date.now()) / 1000);
+  if (remaining > 0) {
+    if (remaining !== timer.remaining) {
+      timer.remaining = remaining;
+      renderTimer();
+    }
+    return;
+  }
+  timer.remaining = 0;
+  completePhase();
+}
+
+function completePhase() {
+  timer.running = false;
+  const finished = timer.phase;
+
+  if (finished === "focus") {
+    const minutes = Math.round(timer.total / 60);
+    state.history.push({ ts: Date.now(), minutes, phase: "focus" });
+    state.cycle += 1;
+    save();
+    renderStats();
+  }
+
+  if (state.settings.notifications) {
+    invoke("notify", {
+      title: finished === "focus" ? "Focus session complete" : "Break over",
+      body: finished === "focus" ? "Time for a break." : "Back to focus when you're ready.",
+    }).catch(() => {});
+  }
+
+  advance(true);
+  renderTimer();
+}
+
+function advance(autoStartNext) {
+  if (timer.phase === "focus") {
+    const needed = Math.max(1, state.settings.sessionsUntilLong);
+    timer.phase = state.cycle > 0 && state.cycle % needed === 0 ? "longBreak" : "shortBreak";
+  } else {
+    timer.phase = "focus";
+  }
+
+  timer.total = phaseDuration(timer.phase);
+  timer.remaining = timer.total;
+
+  if (autoStartNext && state.settings.autoStart) {
+    startTimer();
+  }
+}
+
+/* ------------------------------------------------------------- block state */
+
+async function refreshStatus() {
+  try {
+    const status = await invoke("block_status");
+    block.active = status.active;
+    block.remaining = status.remaining;
+    block.ready = status.elevatedReady !== false;
+    renderStatus();
+  } catch (error) {
+    /* keep the previous state when the bridge hiccups */
+  }
+}
+
+function renderStatus() {
+  const sites = state.sites.length;
+  const words = `${sites} site${sites === 1 ? "" : "s"}`;
+
+  $("statusDot").classList.toggle("is-blocking", block.active);
+  $("statusTitle").textContent = block.active ? "Blocking" : "Not blocking";
+  $("statusSub").textContent = block.active
+    ? `${formatClock(block.remaining)} · ${words}`
+    : `${words} ready`;
+
+  $("blockSummary").textContent = block.active
+    ? `Blocking ${words} · ${formatClock(block.remaining)} left`
+    : "Not blocking";
+  $("stopBlockBtn").disabled = !block.active;
+
+  $("setupBanner").hidden = block.ready;
+}
+
+async function blockFor(seconds) {
+  if (!state.sites.length) {
+    toast("Add a site before blocking.", true);
+    return;
+  }
+  const wanted = Math.max(60, Math.round(seconds));
+  if (block.active && block.remaining >= wanted - 5) return;
+
+  try {
+    await invoke("apply_block", { seconds: wanted, sites: state.sites.slice() });
+    toast(`Blocked for ${formatMinutes(wanted / 60)}`);
+    await refreshStatus();
+  } catch (error) {
+    toast(typeof error === "string" ? error : "Could not start the block.", true);
+  }
+}
+
+async function stopBlock() {
+  try {
+    await invoke("clear_block");
+    const now = new Date();
+    for (const schedule of state.schedules) {
+      const window = activeWindow(schedule, now);
+      if (window) stoppedWindows.add(`${schedule.id}:${window.end.getTime()}`);
+    }
+    toast("Block stopped.");
+    await refreshStatus();
+  } catch (error) {
+    toast(typeof error === "string" ? error : "Could not stop the block.", true);
+  }
+}
+
+/* --------------------------------------------------------------- schedules */
+
+function minutesOf(value) {
+  const [hours, minutes] = String(value || "0:0").split(":").map(Number);
+  return (hours || 0) * 60 + (minutes || 0);
+}
+
+function activeWindow(schedule, now) {
+  if (!schedule.enabled || !schedule.days.length) return null;
+  const start = minutesOf(schedule.start);
+  const end = minutesOf(schedule.end);
+  if (start === end) return null;
+
+  const day = (now.getDay() + 6) % 7; // Monday = 0
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
+  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+
+  const endFor = (offsetDays) => new Date(midnight + (offsetDays * 1440 + end) * 60000);
+  const overnight = end < start;
+
+  if (!overnight) {
+    if (schedule.days.includes(day) && nowMinutes >= start && nowMinutes < end) {
+      return { start: new Date(midnight + start * 60000), end: endFor(0) };
+    }
+    return null;
+  }
+
+  if (schedule.days.includes(day) && nowMinutes >= start) {
+    return { start: new Date(midnight + start * 60000), end: endFor(1) };
+  }
+  const previous = (day + 6) % 7;
+  if (schedule.days.includes(previous) && nowMinutes < end) {
+    return { start: new Date(midnight - (1440 - start) * 60000), end: endFor(0) };
+  }
+  return null;
+}
+
+function scheduleDaysText(days) {
+  const sorted = [...days].sort((a, b) => a - b);
+  if (sorted.length === 7) return "Every day";
+  if (sorted.join(",") === "0,1,2,3,4") return "Weekdays";
+  if (sorted.join(",") === "5,6") return "Weekends";
+  return sorted.map((day) => DAY_NAMES[day]).join(", ");
+}
+
+function renderSchedules() {
+  const list = $("scheduleList");
+  list.innerHTML = "";
+  if (!state.schedules.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "No schedules yet — add a window like Mon–Fri 09:00–17:00.";
+    list.appendChild(empty);
+    return;
+  }
+
+  const now = new Date();
+  for (const schedule of state.schedules) {
+    const window = activeWindow(schedule, now);
+    const row = document.createElement("div");
+    row.className = "row-item";
+
+    const main = document.createElement("div");
+    main.className = "main";
+    const title = document.createElement("strong");
+    title.textContent = schedule.name || "Focus window";
+    const detail = document.createElement("small");
+    detail.textContent = `${scheduleDaysText(schedule.days)} · ${schedule.start} – ${schedule.end}`;
+    main.append(title, detail);
+
+    const remove = document.createElement("button");
+    remove.className = "icon-btn";
+    remove.title = "Delete schedule";
+    remove.textContent = "✕";
+    remove.addEventListener("click", () => deleteSchedule(schedule.id));
+
+    row.append(main);
+    if (window && !stoppedWindows.has(`${schedule.id}:${window.end.getTime()}`)) {
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = "Blocking now";
+      row.appendChild(badge);
+    } else {
+      const badge = document.createElement("span");
+      badge.className = "badge is-muted";
+      badge.textContent = schedule.enabled ? "Scheduled" : "Off";
+      row.appendChild(badge);
+    }
+    row.append(remove);
+    row.addEventListener("click", (event) => {
+      if (event.target.closest("button")) return;
+      openScheduleDialog(schedule);
+    });
+    list.appendChild(row);
+  }
+}
+
+function scheduleTick() {
+  const now = new Date();
+  for (const schedule of state.schedules) {
+    const window = activeWindow(schedule, now);
+    if (!window) continue;
+    const key = `${schedule.id}:${window.end.getTime()}`;
+    if (appliedWindows.has(key) || stoppedWindows.has(key)) continue;
+    appliedWindows.add(key);
+    const seconds = Math.round((window.end.getTime() - now.getTime()) / 1000);
+    if (seconds > 30) blockFor(seconds);
+  }
+  renderSchedules();
+}
+
+/* ------------------------------------------------------------ schedule UI */
+
+function openScheduleDialog(schedule) {
+  editingSchedule = schedule || null;
+  $("dialogTitle").textContent = schedule ? "Edit schedule" : "New schedule";
+  $("schedName").value = schedule ? schedule.name : "";
+  $("schedStart").value = schedule ? schedule.start : "09:00";
+  $("schedEnd").value = schedule ? schedule.end : "17:00";
+  dialogDays = new Set(schedule ? schedule.days : [0, 1, 2, 3, 4]);
+  $("schedDelete").hidden = !schedule;
+  paintDays();
+  $("scheduleDialog").hidden = false;
+  $("schedName").focus();
+}
+
+function paintDays() {
+  document.querySelectorAll(".day").forEach((button) => {
+    button.classList.toggle("is-on", dialogDays.has(Number(button.dataset.day)));
+  });
+}
+
+function closeScheduleDialog() {
+  $("scheduleDialog").hidden = true;
+  editingSchedule = null;
+}
+
+function saveSchedule() {
+  if (!dialogDays.size) {
+    toast("Pick at least one day.", true);
+    return;
+  }
+  const start = $("schedStart").value || "09:00";
+  const end = $("schedEnd").value || "17:00";
+  if (start === end) {
+    toast("Start and end can't match.", true);
+    return;
+  }
+
+  const payload = {
+    name: $("schedName").value.trim() || "Focus window",
+    days: [...dialogDays].sort((a, b) => a - b),
+    start,
+    end,
+    enabled: true,
+  };
+
+  if (editingSchedule) {
+    Object.assign(editingSchedule, payload);
+  } else {
+    state.schedules.push({ id: crypto.randomUUID(), ...payload });
+  }
+
+  save();
+  renderSchedules();
+  closeScheduleDialog();
+  toast("Schedule saved.");
+}
+
+function deleteSchedule(id) {
+  const index = state.schedules.findIndex((schedule) => schedule.id === id);
+  if (index === -1) return;
+  state.schedules.splice(index, 1);
+  save();
+  renderSchedules();
+  toast("Schedule removed.");
+}
+
+/* ------------------------------------------------------------------- sites */
+
+function renderSites() {
+  const filter = $("siteFilter").value.trim().toLowerCase();
+  const list = $("siteList");
+  list.innerHTML = "";
+
+  const visible = state.sites.filter((site) => site.includes(filter));
+
+  if (!state.sites.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "No sites yet. Add one above, or start with a pack.";
+    list.appendChild(empty);
+  } else if (!visible.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "No site matches that filter.";
+    list.appendChild(empty);
+  } else {
+    for (const site of visible) {
+      const row = document.createElement("div");
+      row.className = "row-item";
+      const main = document.createElement("div");
+      main.className = "main";
+      const title = document.createElement("strong");
+      title.textContent = site;
+      main.appendChild(title);
+
+      const remove = document.createElement("button");
+      remove.className = "icon-btn";
+      remove.title = `Remove ${site}`;
+      remove.textContent = "✕";
+      remove.addEventListener("click", () => {
+        state.sites = state.sites.filter((value) => value !== site);
+        save();
+        renderSites();
+        renderStatus();
+      });
+
+      row.append(main, remove);
+      list.appendChild(row);
+    }
+  }
+
+  $("siteCount").textContent = `${state.sites.length} site${state.sites.length === 1 ? "" : "s"}`;
+}
+
+function addSite(raw) {
+  const domain = normalizeDomain(raw);
+  if (!domain) {
+    toast("That doesn't look like a domain.", true);
+    return false;
+  }
+  if (state.sites.includes(domain)) {
+    toast(`${domain} is already listed.`);
+    return false;
+  }
+  state.sites.push(domain);
+  state.sites.sort();
+  save();
+  renderSites();
+  renderStatus();
+  return true;
+}
+
+function addPack(name) {
+  const pack = PACKS[name] || [];
+  let added = 0;
+  for (const domain of pack) {
+    if (!state.sites.includes(domain)) {
+      state.sites.push(domain);
+      added += 1;
+    }
+  }
+  state.sites.sort();
+  save();
+  renderSites();
+  renderStatus();
+  toast(added ? `Added ${added} site${added === 1 ? "" : "s"}.` : "Those sites are already listed.");
+}
+
+/* --------------------------------------------------------------- progress */
+
+function renderStats() {
+  const today = startOfToday();
+  const weekAgo = today - 6 * 86400000;
+  let todayMinutes = 0;
+  let weekMinutes = 0;
+
+  for (const entry of state.history) {
+    if (entry.ts >= today) todayMinutes += entry.minutes;
+    if (entry.ts >= weekAgo) weekMinutes += entry.minutes;
+  }
+
+  $("todayTotal").textContent = formatMinutes(todayMinutes);
+  $("weekTotal").textContent = formatMinutes(weekMinutes);
+  $("sessionCount").textContent = String(state.history.length);
+  $("streakValue").textContent = String(streak());
+
+  const chart = $("chart");
+  chart.innerHTML = "";
+  const days = [];
+  for (let offset = 6; offset >= 0; offset -= 1) {
+    const date = new Date(today - offset * 86400000);
+    const minutes = state.history
+      .filter((entry) => new Date(entry.ts).toDateString() === date.toDateString())
+      .reduce((sum, entry) => sum + entry.minutes, 0);
+    days.push({ date, minutes });
+  }
+  const peak = Math.max(60, ...days.map((day) => day.minutes));
+
+  for (const day of days) {
+    const column = document.createElement("div");
+    column.className = "chart-col";
+    const value = document.createElement("span");
+    value.className = "chart-value";
+    value.textContent = day.minutes ? formatMinutes(day.minutes) : "";
+    const bar = document.createElement("div");
+    bar.className = "chart-bar" + (day.minutes ? "" : " is-empty");
+    bar.style.height = `${Math.max(4, (day.minutes / peak) * 128)}px`;
+    const label = document.createElement("span");
+    label.className = "chart-day";
+    label.textContent = DAY_NAMES[(day.date.getDay() + 6) % 7];
+    column.append(value, bar, label);
+    chart.appendChild(column);
+  }
+
+  const recent = $("recentList");
+  recent.innerHTML = "";
+  const entries = [...state.history].sort((a, b) => b.ts - a.ts).slice(0, 8);
+  if (!entries.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "No sessions yet — start a focus timer.";
+    recent.appendChild(empty);
+  } else {
+    for (const entry of entries) {
+      const row = document.createElement("div");
+      row.className = "row-item";
+      const main = document.createElement("div");
+      main.className = "main";
+      const title = document.createElement("strong");
+      title.textContent = formatMinutes(entry.minutes) + " focus";
+      const detail = document.createElement("small");
+      const date = new Date(entry.ts);
+      detail.textContent = `${date.toLocaleDateString()} · ${date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+      main.append(title, detail);
+      row.append(main);
+      recent.appendChild(row);
+    }
+  }
+
+  $("dataSummary").textContent = state.history.length
+    ? `${state.history.length} sessions · ${formatMinutes(state.history.reduce((sum, entry) => sum + entry.minutes, 0))} focused`
+    : "No sessions recorded yet.";
+}
+
+function streak() {
+  if (!state.history.length) return 0;
+  const daysWithSessions = new Set(state.history.map((entry) => new Date(entry.ts).toDateString()));
+  let count = 0;
+  const cursor = new Date();
+  if (!daysWithSessions.has(cursor.toDateString())) {
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  while (daysWithSessions.has(cursor.toDateString())) {
+    count += 1;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  return count;
+}
+
+/* --------------------------------------------------------------- settings */
+
+function loadSettingsIntoForm() {
+  const s = state.settings;
+  $("cfgFocus").value = s.focus;
+  $("cfgBreak").value = s.shortBreak;
+  $("cfgLong").value = s.longBreak;
+  $("cfgSessions").value = s.sessionsUntilLong;
+  $("autoBlock").checked = s.autoBlock;
+  $("autoStart").checked = s.autoStart;
+  $("notifications").checked = s.notifications;
+  $("cfgAutostart").checked = s.autostart;
+  $("helperText").textContent = block.ready
+    ? "Blocker asks for administrator approval once per block, then edits the hosts file for you."
+    : "No elevation tool found (pkexec or sudo). Install polkit to allow blocking.";
+}
+
+function applyDurationInput(id, key) {
+  const raw = Number($(id).value);
+  if (!Number.isFinite(raw) || raw < 1) return;
+  state.settings[key] = Math.round(raw);
+  if (!timer.running && timer.phase === "focus" && key === "focus") {
+    timer.total = phaseDuration("focus");
+    timer.remaining = timer.total;
+  }
+  if (!timer.running && timer.phase !== "focus") {
+    timer.total = phaseDuration(timer.phase);
+    timer.remaining = timer.total;
+  }
+  save();
+  renderTimer();
+  renderSettingsExtras();
+}
+
+function renderSettingsExtras() {
+  const preset = document.querySelector(".preset.is-active");
+  document.querySelectorAll(".preset").forEach((button) => {
+    const matches =
+      Number(button.dataset.focus) === state.settings.focus &&
+      Number(button.dataset.break) === state.settings.shortBreak;
+    button.classList.toggle("is-active", matches);
+  });
+  void preset;
+}
+
+/* ------------------------------------------------------------------- boot */
+
+function wire() {
+  document.querySelectorAll(".nav-item").forEach((item) => {
+    item.addEventListener("click", () => setView(item.dataset.view));
+  });
+
+  $("startBtn").addEventListener("click", startTimer);
+  $("resetBtn").addEventListener("click", resetTimer);
+  $("skipBtn").addEventListener("click", skipPhase);
+
+  document.querySelectorAll(".preset").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.settings.focus = Number(button.dataset.focus);
+      state.settings.shortBreak = Number(button.dataset.break);
+      if (!timer.running) resetTimer();
+      loadSettingsIntoForm();
+      renderSettingsExtras();
+      save();
+    });
+  });
+
+  document.querySelectorAll("#chips .chip").forEach((chip) => {
+    chip.addEventListener("click", () => blockFor(Number(chip.dataset.min) * 60));
+  });
+  $("stopBlockBtn").addEventListener("click", stopBlock);
+
+  $("autoBlock").addEventListener("change", (event) => {
+    state.settings.autoBlock = event.target.checked;
+    save();
+  });
+  $("autoStart").addEventListener("change", (event) => {
+    state.settings.autoStart = event.target.checked;
+    save();
+  });
+  $("notifications").addEventListener("change", (event) => {
+    state.settings.notifications = event.target.checked;
+    save();
+  });
+
+  $("addSiteForm").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (addSite($("siteInput").value)) $("siteInput").value = "";
+  });
+  document.querySelectorAll("[data-pack]").forEach((button) => {
+    button.addEventListener("click", () => addPack(button.dataset.pack));
+  });
+  $("siteFilter").addEventListener("input", renderSites);
+
+  $("addScheduleBtn").addEventListener("click", () => openScheduleDialog(null));
+  $("schedCancel").addEventListener("click", closeScheduleDialog);
+  $("schedSave").addEventListener("click", saveSchedule);
+  $("schedDelete").addEventListener("click", () => {
+    if (editingSchedule) deleteSchedule(editingSchedule.id);
+    closeScheduleDialog();
+  });
+  document.querySelectorAll(".day").forEach((button) => {
+    button.addEventListener("click", () => {
+      const day = Number(button.dataset.day);
+      if (dialogDays.has(day)) dialogDays.delete(day);
+      else dialogDays.add(day);
+      paintDays();
+    });
+  });
+  $("scheduleDialog").addEventListener("click", (event) => {
+    if (event.target.id === "scheduleDialog") closeScheduleDialog();
+  });
+
+  $("cfgFocus").addEventListener("change", () => applyDurationInput("cfgFocus", "focus"));
+  $("cfgBreak").addEventListener("change", () => applyDurationInput("cfgBreak", "shortBreak"));
+  $("cfgLong").addEventListener("change", () => applyDurationInput("cfgLong", "longBreak"));
+  $("cfgSessions").addEventListener("change", () => {
+    const value = Number($("cfgSessions").value);
+    if (value >= 2) {
+      state.settings.sessionsUntilLong = Math.round(value);
+      save();
+      renderTimer();
+    }
+  });
+
+  $("cfgAutostart").addEventListener("change", async (event) => {
+    const enabled = event.target.checked;
+    try {
+      await invoke("set_autostart", { enabled });
+      state.settings.autostart = enabled;
+      save();
+      toast(enabled ? "Blocker will start with your session." : "Autostart disabled.");
+    } catch (error) {
+      event.target.checked = !enabled;
+      toast("Could not change the autostart setting.", true);
+    }
+  });
+
+  $("testElevation").addEventListener("click", async () => {
+    try {
+      await invoke("apply_block", { seconds: 60, sites: state.sites.length ? state.sites : ["example.com"] });
+      toast("Permissions look good.");
+      await refreshStatus();
+    } catch (error) {
+      toast(typeof error === "string" ? error : "Permission test failed.", true);
+    }
+  });
+
+  $("clearHistory").addEventListener("click", () => {
+    state.history = [];
+    state.cycle = 0;
+    save();
+    renderStats();
+    renderTimer();
+    toast("History cleared.");
+  });
+
+  $("setupDismiss").addEventListener("click", () => {
+    $("setupBanner").hidden = true;
+  });
+
+  document.addEventListener("keydown", (event) => {
+    const tag = document.activeElement ? document.activeElement.tagName : "";
+    if (tag === "INPUT" || tag === "TEXTAREA") return;
+    if (event.code === "Space") {
+      event.preventDefault();
+      startTimer();
+    }
+    if (event.key === "Escape") closeScheduleDialog();
+    const views = ["focus", "schedules", "sites", "progress", "settings"];
+    if (event.key >= "1" && event.key <= "5") setView(views[Number(event.key) - 1]);
+  });
+}
+
+async function boot() {
+  try {
+    const loaded = await invoke("load_state");
+    if (loaded) {
+      state.sites = Array.isArray(loaded.sites) ? loaded.sites.filter(Boolean) : [];
+      state.settings = { ...DEFAULT_SETTINGS, ...(loaded.settings || {}) };
+      state.schedules = Array.isArray(loaded.schedules) ? loaded.schedules : [];
+      state.history = Array.isArray(loaded.history) ? loaded.history : [];
+      state.cycle = Number(loaded.cycle) || 0;
+    }
+  } catch (error) {
+    toast("Could not read saved settings.", true);
+  }
+
+  wire();
+  timer.total = phaseDuration("focus");
+  timer.remaining = timer.total;
+
+  loadSettingsIntoForm();
+  renderTimer();
+  renderSites();
+  renderSchedules();
+  renderStats();
+  renderSettingsExtras();
+  await refreshStatus();
+
+  setInterval(tick, 250);
+  setInterval(refreshStatus, 5000);
+  setInterval(scheduleTick, 15000);
+  scheduleTick();
+}
+
+document.addEventListener("DOMContentLoaded", boot);
