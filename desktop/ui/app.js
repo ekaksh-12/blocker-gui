@@ -172,7 +172,7 @@ function renderDots() {
   }
 }
 
-function startTimer() {
+async function startTimer() {
   if (timer.running) {
     timer.running = false;
     timer.remaining = Math.max(0, Math.round((timer.deadline - Date.now()) / 1000));
@@ -181,12 +181,20 @@ function startTimer() {
   }
 
   if (timer.remaining <= 0) timer.remaining = phaseDuration(timer.phase);
+
+  // When auto-blocking, confirm the block before starting the countdown so a
+  // cancelled or failed elevation never leaves a running timer with no block.
+  if (timer.phase === "focus" && state.settings.autoBlock) {
+    try {
+      await blockFor(timer.remaining);
+    } catch (error) {
+      toast(typeof error === "string" ? error : "Could not start the block.", true);
+      return;
+    }
+  }
+
   timer.deadline = Date.now() + timer.remaining * 1000;
   timer.running = true;
-
-  if (timer.phase === "focus" && state.settings.autoBlock) {
-    blockFor(timer.remaining).catch(() => {});
-  }
   renderTimer();
 }
 
