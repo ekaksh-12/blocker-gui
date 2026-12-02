@@ -6,8 +6,10 @@ pub mod permissions;
 pub mod server;
 
 pub use blocker::{
-    Unit, arm_block, armed_until, current_exe, disarm_block, load_mode, remaining_seconds,
-    save_mode, set_block, set_unblock, spawn_detached, wait_unlock,
+    PASSPHRASE_LEN, PASSPHRASE_LEN_MAX, PASSPHRASE_LEN_MIN, Pending, Unit, arm_block, armed_until,
+    check_passphrase, current_exe, disarm_block, kill_all, load_mode, passphrase_len,
+    passphrase_required, pending_block, remaining_seconds, save_mode, save_passphrase_len,
+    save_passphrase_required, set_block, set_unblock, spawn_detached, wait_unlock,
 };
 pub use hosts::{
     Mode, add_domain, apply, apply_block, apply_domains, clean_block, is_blocked, list_domains,

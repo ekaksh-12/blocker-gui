@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 
-use crate::blocker::{Unit, set_block, set_unblock, show_status, wait_unlock};
+use crate::blocker::{Unit, kill_all, set_block, set_unblock, show_status, wait_unlock};
 use crate::hosts::{Mode, add_domain, list_domains, normalize_domain, remove_domain};
 
 #[derive(Parser)]
@@ -31,8 +31,10 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = Mode::Blacklist)]
         mode: Mode,
     },
-    /// Lift the current block (requires the 10000 keystroke passphrase)
+    /// Lift the current block (requires the keystroke passphrase)
     Unblock,
+    /// Emergency stop: stop Blocker and lift any block, without the passphrase
+    Kill,
     /// Show how long the current block has left
     Status,
     /// Internal: wait for the block to expire, then clean up
@@ -67,6 +69,7 @@ impl Cli {
             Commands::List => list_domains(),
             Commands::Block { amount, unit, mode } => set_block(amount, unit, mode),
             Commands::Unblock => set_unblock(),
+            Commands::Kill => kill_all(),
             Commands::Status => show_status(),
             Commands::WaitUnlock => wait_unlock(),
         }

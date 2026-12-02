@@ -12,7 +12,7 @@ use tauri::{AppHandle, Manager};
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 struct Settings {
     focus: u32,
     short_break: u32,
@@ -22,6 +22,7 @@ struct Settings {
     auto_start: bool,
     notifications: bool,
     autostart: bool,
+    require_passphrase: bool,
 }
 
 impl Default for Settings {
@@ -35,6 +36,7 @@ impl Default for Settings {
             auto_start: false,
             notifications: true,
             autostart: false,
+            require_passphrase: false,
         }
     }
 }
@@ -88,6 +90,9 @@ struct BlockStatus {
     active: bool,
     remaining: u64,
     elevated_ready: bool,
+    /// Hosts still blocked although the deadline is gone — the GUI may offer to
+    /// clean it up even though no countdown is running.
+    stale: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -122,11 +127,38 @@ fn save_state(app: AppHandle, state: AppState) -> Result<(), String> {
 #[tauri::command]
 fn block_status() -> BlockStatus {
     let remaining = blocker::remaining_seconds().unwrap_or(0);
-    let active = remaining > 0 && blocker::hosts::is_blocked();
+    let blocked = blocker::hosts::is_blocked();
+    let active = remaining > 0 && blocked;
     BlockStatus {
         active,
         remaining: if active { remaining } else { 0 },
         elevated_ready: elevation_available(),
+        stale: blocked && !active,
+    }
+}
+
+/// Reconcile a block left behind by a reboot or a crash: the hosts file and the
+/// deadline survive, but the watcher that lifts the block and serves the focus
+/// page does not. Reports what it did so the UI can say so.
+#[tauri::command]
+async fn reconcile_block() -> Result<String, String> {
+    match blocker::pending_block() {
+        blocker::Pending::None => Ok("none".to_string()),
+        blocker::Pending::Expired => {
+            tauri::async_runtime::spawn_blocking(move || {
+                elevate(&["clear".to_string(), "0".to_string()])?;
+                wait_until(false)
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+            Ok("cleaned".to_string())
+        }
+        blocker::Pending::Active => {
+            tauri::async_runtime::spawn_blocking(move || elevate(&["resume".to_string()]))
+                .await
+                .map_err(|error| error.to_string())??;
+            Ok("resumed".to_string())
+        }
     }
 }
 
@@ -326,10 +358,43 @@ async fn apply_block(seconds: u64, sites: Vec<String>, mode: String) -> Result<(
 }
 
 #[tauri::command]
-async fn clear_block() -> Result<(), String> {
+async fn clear_block(keystrokes: u64) -> Result<(), String> {
+    // Same rule the elevated helper applies; checked here too so a locked early
+    // exit fails with a clear message instead of a password prompt.
+    blocker::check_passphrase(keystrokes)?;
     tauri::async_runtime::spawn_blocking(move || {
-        elevate(&["clear".to_string()])?;
+        elevate(&["clear".to_string(), keystrokes.to_string()])?;
         wait_until(false)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn passphrase_len() -> u16 {
+    blocker::passphrase_len()
+}
+
+#[tauri::command]
+async fn set_passphrase_len(len: u16) -> Result<(), String> {
+    let len = len.clamp(blocker::PASSPHRASE_LEN_MIN, blocker::PASSPHRASE_LEN_MAX);
+    tauri::async_runtime::spawn_blocking(move || {
+        elevate(&["passphrase_len".to_string(), len.to_string()])
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn passphrase_required() -> bool {
+    blocker::passphrase_required()
+}
+
+#[tauri::command]
+async fn set_require_passphrase(required: bool) -> Result<(), String> {
+    let flag = if required { "1" } else { "0" };
+    tauri::async_runtime::spawn_blocking(move || {
+        elevate(&["passphrase".to_string(), flag.to_string()])
     })
     .await
     .map_err(|error| error.to_string())?
@@ -408,13 +473,61 @@ fn run_elevated_helper(args: &[String]) -> i32 {
                 }
             }
         }
-        Some("clear") => match blocker::disarm_block() {
-            Ok(()) => 0,
-            Err(error) => {
-                eprintln!("Could not clear the block: {error}");
-                1
+        Some("clear") => {
+            let keystrokes = args
+                .get(1)
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            if let Err(error) = blocker::check_passphrase(keystrokes) {
+                eprintln!("{error}");
+                return 1;
             }
-        },
+            match blocker::disarm_block() {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("Could not clear the block: {error}");
+                    1
+                }
+            }
+        }
+        Some("passphrase") => {
+            let required = args.get(1).map(String::as_str) == Some("1");
+            match blocker::save_passphrase_required(required) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("Could not save the passphrase setting: {error}");
+                    1
+                }
+            }
+        }
+        Some("passphrase_len") => {
+            let len = args
+                .get(1)
+                .and_then(|value| value.parse::<u16>().ok())
+                .unwrap_or(blocker::PASSPHRASE_LEN);
+            match blocker::save_passphrase_len(len) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("Could not save the passphrase length: {error}");
+                    1
+                }
+            }
+        }
+        Some("resume") => {
+            // Still armed? Re-launch the watcher (as root) so the countdown ends
+            // the block and the focus page is served again. Otherwise nothing to do.
+            let armed = blocker::remaining_seconds().map(|left| left > 0).unwrap_or(false);
+            if !armed || !blocker::hosts::is_blocked() {
+                return 0;
+            }
+            match blocker::spawn_detached(&blocker::current_exe(), &["--elevated", "wait"]) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("Could not restore the unlock watcher: {error}");
+                    1
+                }
+            }
+        }
         Some("wait") => {
             blocker::wait_unlock();
             0
@@ -428,6 +541,12 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--elevated") {
         std::process::exit(run_elevated_helper(&args[2..]));
     }
+    // Emergency stop without opening the window:
+    // `Blocker kill` (sudo / Administrator terminal).
+    if matches!(args.get(1).map(String::as_str), Some("kill") | Some("--kill")) {
+        blocker::kill_all();
+        std::process::exit(0);
+    }
 
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
@@ -439,8 +558,13 @@ fn main() {
             load_state,
             save_state,
             block_status,
+            reconcile_block,
             apply_block,
             clear_block,
+            passphrase_len,
+            passphrase_required,
+            set_require_passphrase,
+            set_passphrase_len,
             notify,
             set_autostart,
             autostart_enabled

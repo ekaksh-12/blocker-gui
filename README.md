@@ -31,7 +31,16 @@ and to apps that use the system resolver.
 - **Progress** — daily/weekly totals, a seven-day chart, streaks and recent sessions.
 - **A focus page** — blocked requests land on a local page with a live countdown instead of a
   connection error.
-- **Emergency escape hatch** — the CLI keeps the original 10,000-keystroke unblock.
+- **Plain blocks** — *Block right now* arms a block for a preset or a length you type, with no
+  pomodoro involved.
+- **Emergency escape hatch** — the CLI keeps the keystroke passphrase (10,000 by default), and
+  *Settings → Early exit* makes the GUI's Stop button ask for the same passphrase, at a length you
+  choose (1 to 50,000 keystrokes). The check runs in the elevated helper, so it cannot be skipped
+  from the window.
+- **Explained in place** — an ⓘ button beside every setting opens a plain-language explanation.
+- **Survives a reboot** — the hosts entries and the deadline persist, and Blocker reconciles them
+  on launch: an expired block is cleaned up, a block that is still counting down gets its unlock
+  watcher and local focus page back.
 
 ## Download
 
@@ -91,10 +100,38 @@ sudo blocker add youtube.com     # add a domain to the block list
 blocker list                     # show the list
 sudo blocker block 30 min        # block everything on the list for 30 minutes
 blocker status                   # time left on the current block
-sudo blocker unblock             # 10,000 keystrokes to lift it early
+sudo blocker unblock             # keystrokes to lift it early (10,000 by default)
+sudo blocker kill                # emergency: stop the app and lift every block
 ```
 
 `blocker block 2 hour` also works, and `sudo blocker remove youtube.com` removes a domain.
+
+## If something goes wrong
+
+You are never trapped by a block: every block has a timer and ends on its own, and this one command
+stops the app and clears everything it changed:
+
+```bash
+sudo ./Blocker_0.2.0_amd64.AppImage kill    # AppImage
+sudo /usr/bin/blocker-desktop kill          # installed .deb
+sudo blocker kill                           # the CLI, if you built it
+```
+
+```powershell
+& "C:\Program Files\Blocker\Blocker.exe" kill   # Administrator PowerShell
+```
+
+```bash
+sudo /Applications/Blocker.app/Contents/MacOS/Blocker kill   # macOS
+```
+
+It restores the original hosts file, unlocks it, drops the deadline so nothing re-arms, and stops
+the Blocker window. It deliberately does **not** ask for the passphrase — it is the way out when the
+GUI is misbehaving. The leftover watcher process notices the missing deadline and exits within a few
+seconds, which also closes the local focus-page servers.
+
+A reboot alone never lifts a block (the hosts entries and the deadline survive); the app reconciles
+them on its next launch — see the feature list above.
 
 ## Modes: blacklist vs allow-list
 

@@ -12,6 +12,7 @@ const DEFAULT_SETTINGS = {
   autoStart: false,
   notifications: true,
   autostart: false,
+  requirePassphrase: false,
 };
 
 const PACKS = {
@@ -41,7 +42,13 @@ const timer = {
   deadline: 0,
 };
 
-const block = { active: false, remaining: 0, ready: true };
+const block = { active: false, remaining: 0, ready: true, stale: false };
+
+/* Early exit: the keystroke count comes from Rust so the CLI and the GUI always
+   agree. Typing is counted, never stored or verified. */
+const PASSPHRASE_FALLBACK = 10000;
+let PASSPHRASE_LEN = PASSPHRASE_FALLBACK;
+const passphrase = { typed: 0 };
 
 const appliedWindows = new Set();
 const stoppedWindows = new Set();
@@ -257,6 +264,7 @@ async function refreshStatus() {
     block.active = status.active;
     block.remaining = status.remaining;
     block.ready = status.elevatedReady !== false;
+    block.stale = status.stale === true;
     renderStatus();
   } catch (error) {
     /* keep the previous state when the bridge hiccups */
@@ -282,8 +290,10 @@ function renderStatus() {
     ? (allow
       ? `Allow-only · ${words} · ${formatClock(block.remaining)} left`
       : `Blocking ${words} · ${formatClock(block.remaining)} left`)
-    : "Not blocking";
-  $("stopBlockBtn").disabled = !block.active;
+    : block.stale
+      ? "Blocked sites are still in the hosts file from an earlier session — press Stop to clean them up"
+      : "Not blocking";
+  $("stopBlockBtn").disabled = !block.active && !block.stale;
 
   $("setupBanner").hidden = block.ready;
 }
@@ -323,8 +333,34 @@ async function blockFor(seconds) {
 }
 
 async function stopBlock() {
+  if (!block.active && !block.stale) return;
+  // A block whose deadline already passed is not being cut short, so the
+  // passphrase only guards a block that is still counting down.
+  if (block.active && state.settings.requirePassphrase) {
+    openPassphrase();
+    return;
+  }
+  await liftBlock(0);
+}
+
+/* ------------------------------------------------------- startup reconcile */
+
+async function reconcileBlock() {
   try {
-    await invoke("clear_block");
+    const outcome = await invoke("reconcile_block");
+    if (outcome === "cleaned") {
+      toast("Cleaned up a block left over from before the restart.");
+    } else if (outcome === "resumed") {
+      toast("Restored the running block's timer and focus page.");
+    }
+  } catch (error) {
+    toast(typeof error === "string" ? error : "Could not reconcile the previous block.", true);
+  }
+}
+
+async function liftBlock(keystrokes) {
+  try {
+    await invoke("clear_block", { keystrokes });
     const now = new Date();
     for (const schedule of state.schedules) {
       const window = activeWindow(schedule, now);
@@ -335,6 +371,81 @@ async function stopBlock() {
   } catch (error) {
     toast(typeof error === "string" ? error : "Could not stop the block.", true);
   }
+}
+
+/* ------------------------------------------------------- passphrase dialog */
+
+function openPassphrase() {
+  passphrase.typed = 0;
+  $("passInput").value = "";
+  $("passTarget").textContent = PASSPHRASE_LEN.toLocaleString();
+  $("passphraseDialog").hidden = false;
+  paintPassphrase();
+  $("passInput").focus();
+}
+
+function closePassphrase() {
+  $("passphraseDialog").hidden = true;
+}
+
+function paintPassphrase() {
+  const left = Math.max(0, PASSPHRASE_LEN - passphrase.typed);
+  $("passCount").textContent = `${passphrase.typed.toLocaleString()} / ${PASSPHRASE_LEN.toLocaleString()} keystrokes`;
+  $("passHint").textContent = left
+    ? `${left.toLocaleString()} to go. The text is not saved or checked — only counted.`
+    : "Passphrase complete. Press Stop block to lift it now.";
+  $("passBar").style.width = `${Math.min(100, (passphrase.typed / PASSPHRASE_LEN) * 100)}%`;
+  $("passConfirm").disabled = passphrase.typed < PASSPHRASE_LEN;
+}
+
+async function confirmPassphrase() {
+  if (passphrase.typed < PASSPHRASE_LEN) return;
+  closePassphrase();
+  await liftBlock(PASSPHRASE_LEN);
+}
+
+/* ------------------------------------------------------------ plain block */
+
+function startManualBlock() {
+  const raw = Number($("manualLength").value);
+  const unit = $("manualUnit").value;
+  if (!Number.isFinite(raw) || raw < 1) {
+    toast("Pick a block length of at least 1.", true);
+    return;
+  }
+  const seconds = Math.round(raw * (unit === "hours" ? 3600 : 60));
+  if (seconds < 60) {
+    toast("The shortest block is one minute.", true);
+    return;
+  }
+  blockFor(seconds);
+}
+
+/* -------------------------------------------------------------- help bubbles */
+
+function openHelp(title, body) {
+  $("helpTitle").textContent = title;
+  $("helpBody").textContent = body;
+  $("helpDialog").hidden = false;
+  $("helpClose").focus();
+}
+
+function closeHelp() {
+  $("helpDialog").hidden = true;
+}
+
+function wireHelp() {
+  document.querySelectorAll("[data-help]").forEach((button) => {
+    if (button.dataset.helpWired) return;
+    button.dataset.helpWired = "1";
+    button.title = "What does this mean?";
+    button.setAttribute("aria-label", `${button.dataset.helpTitle || "Explanation"} — what does this mean?`);
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      openHelp(button.dataset.helpTitle || "What is this?", button.dataset.help || "");
+    });
+  });
 }
 
 /* --------------------------------------------------------------- schedules */
@@ -703,9 +814,41 @@ function loadSettingsIntoForm() {
   $("autoStart").checked = s.autoStart;
   $("notifications").checked = s.notifications;
   $("cfgAutostart").checked = s.autostart;
+  paintPassphraseSetting();
   $("helperText").textContent = block.ready
     ? "Blocker asks for administrator approval once per block, then edits the hosts file for you."
     : "No elevation tool found (pkexec or sudo). Install polkit to allow blocking.";
+}
+
+function paintPassphraseSetting() {
+  const required = !!state.settings.requirePassphrase;
+  const words = PASSPHRASE_LEN.toLocaleString();
+  $("requirePassphrase").checked = required;
+  $("passphraseNote").textContent = required
+    ? `On — Stop asks for ${words} keystrokes. Every block still ends on its own when its countdown runs out.`
+    : "Off — the Stop button only needs your administrator password. Changing this asks for it once.";
+  const input = $("passLength");
+  if (document.activeElement !== input) input.value = String(PASSPHRASE_LEN);
+  $("passLenNote").textContent = `Currently ${words} keystrokes. Anything from 1 to 50,000 works — 100 is a short nudge, 10,000 is a real obstacle.`;
+  $("stopBlockBtn").title = required ? "Stopping early needs the passphrase" : "Lift the block";
+}
+
+async function savePassLength(useDefault) {
+  const raw = useDefault ? PASSPHRASE_FALLBACK : Number($("passLength").value);
+  if (!Number.isFinite(raw) || raw < 1) {
+    toast("Use at least 1 keystroke.", true);
+    return;
+  }
+  const len = Math.min(50000, Math.round(raw));
+  try {
+    await invoke("set_passphrase_len", { len });
+    PASSPHRASE_LEN = len;
+    paintPassphraseSetting();
+    toast(`Passphrase is now ${len.toLocaleString()} keystrokes.`);
+  } catch (error) {
+    paintPassphraseSetting();
+    toast(typeof error === "string" ? error : "Could not save the passphrase length.", true);
+  }
 }
 
 function applyDurationInput(id, key) {
@@ -762,6 +905,63 @@ function wire() {
     chip.addEventListener("click", () => blockFor(Number(chip.dataset.min) * 60));
   });
   $("stopBlockBtn").addEventListener("click", stopBlock);
+  $("manualStart").addEventListener("click", startManualBlock);
+  $("manualLength").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") startManualBlock();
+  });
+
+  $("requirePassphrase").addEventListener("change", async (event) => {
+    const enabled = event.target.checked;
+    event.target.disabled = true;
+    try {
+      await invoke("set_require_passphrase", { required: enabled });
+      state.settings.requirePassphrase = enabled;
+      save();
+      paintPassphraseSetting();
+      toast(enabled
+        ? "Stopping a block early now needs the passphrase."
+        : "Stopping a block early no longer needs the passphrase.");
+    } catch (error) {
+      event.target.checked = !enabled;
+      toast(typeof error === "string" ? error : "Could not change the passphrase setting.", true);
+    } finally {
+      event.target.disabled = false;
+    }
+  });
+
+  $("passLengthSave").addEventListener("click", () => savePassLength(false));
+  $("passLengthDefault").addEventListener("click", () => savePassLength(true));
+  $("passLength").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") savePassLength(false);
+  });
+
+  $("passCancel").addEventListener("click", closePassphrase);
+  $("passConfirm").addEventListener("click", confirmPassphrase);
+  $("passphraseDialog").addEventListener("click", (event) => {
+    if (event.target.id === "passphraseDialog") closePassphrase();
+  });
+  $("passInput").addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closePassphrase();
+      return;
+    }
+    if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      passphrase.typed += 1;
+      paintPassphrase();
+    }
+  });
+  $("passInput").addEventListener("paste", (event) => {
+    event.preventDefault();
+    toast("Typing only — paste is disabled for the passphrase.", true);
+  });
+  $("passInput").addEventListener("drop", (event) => event.preventDefault());
+
+  wireHelp();
+  $("helpClose").addEventListener("click", closeHelp);
+  $("helpDialog").addEventListener("click", (event) => {
+    if (event.target.id === "helpDialog") closeHelp();
+  });
 
   $("autoBlock").addEventListener("change", (event) => {
     state.settings.autoBlock = event.target.checked;
@@ -875,7 +1075,10 @@ function wire() {
       event.preventDefault();
       startTimer();
     }
-    if (event.key === "Escape") closeScheduleDialog();
+    if (event.key === "Escape") {
+      closeScheduleDialog();
+      closeHelp();
+    }
     const views = ["focus", "schedules", "sites", "progress", "settings"];
     if (event.key >= "1" && event.key <= "5") setView(views[Number(event.key) - 1]);
   });
@@ -896,7 +1099,18 @@ async function boot() {
     toast("Could not read saved settings.", true);
   }
 
+  try {
+    const length = Number(await invoke("passphrase_len"));
+    if (length >= 1) PASSPHRASE_LEN = length;
+    // The lock lives in the privileged state dir, so trust it over state.json.
+    const required = await invoke("passphrase_required");
+    state.settings.requirePassphrase = required === true;
+  } catch (error) {
+    /* older core without the passphrase setting */
+  }
+
   wire();
+  await reconcileBlock();
   timer.total = phaseDuration("focus");
   timer.remaining = timer.total;
 

@@ -42,6 +42,16 @@ pub fn mode_path() -> PathBuf {
     state_dir().join("mode")
 }
 
+/// "1" when stopping a block early needs the keystroke passphrase.
+pub fn passphrase_path() -> PathBuf {
+    state_dir().join("require_passphrase")
+}
+
+/// How many keystrokes that passphrase needs.
+pub fn passphrase_len_path() -> PathBuf {
+    state_dir().join("passphrase_len")
+}
+
 pub fn ca_cert_path() -> PathBuf {
     state_dir().join("ca.crt")
 }

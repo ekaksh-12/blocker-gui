@@ -61,13 +61,21 @@
     <!-- FOCUS -->
     <section class="view is-active" id="view-focus">
       <header class="view-head">
-        <h1>Focus</h1>
+        <div class="h-line">
+          <h1>Focus</h1>
+          <button class="info" type="button" data-help-title="Focus timer (pomodoro)"
+            data-help="A pomodoro cycle is work, then rest, then work again. Start a focus phase and Blocker blocks your site list for as long as that phase runs; a short break follows, and after a few focus sessions you get a long break. Everything here is optional — the Block right now card does a plain block with no timer.">i</button>
+        </div>
         <p>One pomodoro at a time. Your list is blocked while the timer runs.</p>
       </header>
 
       <div class="focus-grid">
         <div class="card timer-card">
-          <span class="phase-pill" id="phasePill">Focus</span>
+          <div class="pill-row">
+            <span class="phase-pill" id="phasePill">Focus</span>
+            <button class="info" type="button" data-help-title="Current phase"
+              data-help="Focus is work time. Break and Long break are rest time — no block is started for a break. The dots underneath show how many focus sessions you have finished in the current cycle before a long break.">i</button>
+          </div>
 
           <div class="ring-wrap">
             <svg class="ring" viewBox="0 0 280 280" aria-hidden="true">
@@ -88,16 +96,24 @@
             <button class="btn" id="skipBtn">Skip</button>
           </div>
 
-          <div class="presets" id="presets">
-            <button class="preset" data-focus="25" data-break="5">25 / 5</button>
-            <button class="preset" data-focus="50" data-break="10">50 / 10</button>
-            <button class="preset" data-focus="90" data-break="15">90 / 15</button>
+          <div class="presets-row">
+            <div class="presets" id="presets">
+              <button class="preset" data-focus="25" data-break="5">25 / 5</button>
+              <button class="preset" data-focus="50" data-break="10">50 / 10</button>
+              <button class="preset" data-focus="90" data-break="15">90 / 15</button>
+            </div>
+            <button class="info" type="button" data-help-title="Presets"
+              data-help="Shorthand for a timer length: 25 / 5 means 25 minutes of focus followed by a 5 minute break. Picking one overwrites the Focus minutes and Short break values in Settings.">i</button>
           </div>
         </div>
 
         <div class="side-col">
           <div class="card">
-            <h2>Block right now</h2>
+            <div class="h-line">
+              <h2>Block right now</h2>
+              <button class="info" type="button" data-help-title="Plain block (no timer)"
+                data-help="This is blocking on its own, without the pomodoro. Pick a quick length below or type your own and press Start block. It stays armed until the countdown runs out or you stop it, and it is independent of the focus timer — the timer can be paused while this block runs.">i</button>
+            </div>
             <p class="note">Blocks everything on your sites list, even with no timer running.</p>
             <div class="chips" id="chips">
               <button class="chip" data-min="15">15m</button>
@@ -107,6 +123,14 @@
               <button class="chip" data-min="90">90m</button>
               <button class="chip" data-min="120">2h</button>
             </div>
+            <div class="manual-row">
+              <input type="number" id="manualLength" min="1" max="1440" step="1" value="45" aria-label="Block length" />
+              <select id="manualUnit" aria-label="Block length unit">
+                <option value="minutes">minutes</option>
+                <option value="hours">hours</option>
+              </select>
+              <button class="btn btn-primary btn-small" id="manualStart">Start block</button>
+            </div>
             <div class="block-line">
               <span id="blockSummary">Not blocking</span>
               <button class="btn btn-ghost btn-small" id="stopBlockBtn" disabled>Stop</button>
@@ -114,22 +138,38 @@
           </div>
 
           <div class="card">
-            <h2>Behaviour</h2>
-            <label class="switch">
-              <input type="checkbox" id="autoBlock" />
-              <span class="track"></span>
-              <span class="switch-label">Block while focusing</span>
-            </label>
-            <label class="switch">
-              <input type="checkbox" id="autoStart" />
-              <span class="track"></span>
-              <span class="switch-label">Auto-start next phase</span>
-            </label>
-            <label class="switch">
-              <input type="checkbox" id="notifications" />
-              <span class="track"></span>
-              <span class="switch-label">Desktop notifications</span>
-            </label>
+            <div class="h-line">
+              <h2>Behaviour</h2>
+              <button class="info" type="button" data-help-title="Behaviour"
+                data-help="These three switches decide how the timer and Blocker work together: whether starting a focus phase also starts a block, whether phases run back to back, and whether you get a desktop notification when a phase ends.">i</button>
+            </div>
+            <div class="setting-row">
+              <label class="switch">
+                <input type="checkbox" id="autoBlock" />
+                <span class="track"></span>
+                <span class="switch-label">Block while focusing</span>
+              </label>
+              <button class="info" type="button" data-help-title="Block while focusing"
+                data-help="On: pressing Start focus also arms a block for the length of the focus phase, so the sites are blocked the moment you begin. Off: the timer runs but nothing is blocked until you start a block yourself.">i</button>
+            </div>
+            <div class="setting-row">
+              <label class="switch">
+                <input type="checkbox" id="autoStart" />
+                <span class="track"></span>
+                <span class="switch-label">Auto-start next phase</span>
+              </label>
+              <button class="info" type="button" data-help-title="Auto-start next phase"
+                data-help="On: when a phase ends the next one begins immediately (break after focus, focus after break). Off: the timer stops and waits for you to press start.">i</button>
+            </div>
+            <div class="setting-row">
+              <label class="switch">
+                <input type="checkbox" id="notifications" />
+                <span class="track"></span>
+                <span class="switch-label">Desktop notifications</span>
+              </label>
+              <button class="info" type="button" data-help-title="Desktop notifications"
+                data-help="Shows a system notification when a focus session or break ends, so you can keep the app in the background.">i</button>
+            </div>
           </div>
         </div>
       </div>
@@ -138,7 +178,11 @@
     <!-- SCHEDULES -->
     <section class="view" id="view-schedules">
       <header class="view-head">
-        <h1>Schedules</h1>
+        <div class="h-line">
+          <h1>Schedules</h1>
+          <button class="info" type="button" data-help-title="Schedules"
+            data-help="A schedule is a recurring window, for example Mon–Fri 09:00–17:00. Inside that window your sites stay blocked whatever the timer is doing, and Blocker unpauses the block when the window starts. A window whose end is earlier than its start runs past midnight. Schedules only fire while Blocker is running.">i</button>
+        </div>
         <p>Recurring windows where your sites stay blocked, whatever the timer is doing.</p>
         <button class="btn btn-primary" id="addScheduleBtn">New schedule</button>
       </header>
@@ -148,7 +192,11 @@
     <!-- SITES -->
     <section class="view" id="view-sites">
       <header class="view-head">
-        <h1>Sites</h1>
+        <div class="h-line">
+          <h1>Sites</h1>
+          <button class="info" type="button" data-help-title="Block these vs Allow only these"
+            data-help="Block these (deny list): the sites on this list are redirected to a local focus page during a block, and every other site works normally. Allow only these: the opposite — only the listed sites stay reachable and the 100,000 most popular domains are blocked. A hosts file cannot say “everything except this”, so allow-only mode uses a large list of popular domains; obscure or brand-new sites can still slip through.">i</button>
+        </div>
         <p id="sitesHint">Everything on this list is redirected to a local focus page while a block is active.</p>
         <div class="mode-switch" role="group" aria-label="Block mode">
           <button class="mode-btn is-active" data-mode="blacklist">Block these</button>
@@ -188,7 +236,11 @@
     <!-- PROGRESS -->
     <section class="view" id="view-progress">
       <header class="view-head">
-        <h1>Progress</h1>
+        <div class="h-line">
+          <h1>Progress</h1>
+          <button class="info" type="button" data-help-title="Progress"
+            data-help="Today and This week add up the focus minutes you actually finished — a session only counts when a focus timer runs to the end, so pausing or resetting records nothing. Day streak is the number of consecutive days with at least one finished session, counting back from today.">i</button>
+        </div>
         <p>Focus sessions recorded by this app.</p>
       </header>
 
@@ -218,7 +270,11 @@
       </header>
 
       <div class="card">
-        <h2>Timer</h2>
+        <div class="h-line">
+          <h2>Timer</h2>
+          <button class="info" type="button" data-help-title="Timer lengths"
+            data-help="Focus minutes is one work phase. Short break follows most focus phases. Long break replaces the short break after the number of focus sessions you set in Sessions until long break — for example 4 means three short breaks and then a long one.">i</button>
+        </div>
         <div class="field-grid">
           <label class="field"><span>Focus minutes</span><input type="number" id="cfgFocus" min="1" max="240" /></label>
           <label class="field"><span>Short break</span><input type="number" id="cfgBreak" min="1" max="120" /></label>
@@ -228,7 +284,11 @@
       </div>
 
       <div class="card">
-        <h2>Startup</h2>
+        <div class="h-line">
+          <h2>Startup</h2>
+          <button class="info" type="button" data-help-title="Launch at login"
+            data-help="Starts Blocker automatically when you log in, so schedules and reminders work without you opening it. This only launches the app; it never starts a block by itself.">i</button>
+        </div>
         <label class="switch">
           <input type="checkbox" id="cfgAutostart" />
           <span class="track"></span>
@@ -238,7 +298,36 @@
       </div>
 
       <div class="card">
-        <h2>Hosts file</h2>
+        <div class="h-line">
+          <h2>Early exit</h2>
+          <button class="info" type="button" data-help-title="Passphrase to stop early"
+            data-help="A block always ends by itself when its countdown reaches zero. This setting is about ending one early. Off: the Stop button lifts the block after your admin password. On: Stop first makes you type the number of keystrokes set below (10,000 by default) — the same passphrase the command line uses — and the check is repeated inside the elevated helper, so it cannot be skipped from the window. It is friction, not encryption: it is meant to be possible, just deliberately annoying. Forgetting is never dangerous — every block has a timer and ends on its own.">i</button>
+        </div>
+        <div class="setting-row">
+          <label class="switch">
+            <input type="checkbox" id="requirePassphrase" />
+            <span class="track"></span>
+            <span class="switch-label">Require the passphrase to stop early</span>
+          </label>
+        </div>
+        <div class="pass-len-row">
+          <label class="field">
+            <span>Keystrokes the passphrase needs</span>
+            <input type="number" id="passLength" min="1" max="50000" step="1" value="10000" />
+          </label>
+          <button class="btn btn-small" id="passLengthSave">Save</button>
+          <button class="btn btn-ghost btn-small" id="passLengthDefault">Default (10,000)</button>
+        </div>
+        <p class="note" id="passLenNote">Currently 10,000 keystrokes. Anything from 1 to 50,000 works — 100 is a short nudge, 10,000 is a real obstacle.</p>
+        <p class="note" id="passphraseNote">Off — the Stop button only needs your administrator password. Turning this on or off asks for it once.</p>
+      </div>
+
+      <div class="card">
+        <div class="h-line">
+          <h2>Hosts file</h2>
+          <button class="info" type="button" data-help-title="How blocking works"
+            data-help="Blocker edits the system hosts file (/etc/hosts on Linux and macOS, C:\Windows\System32\drivers\etc\hosts on Windows) so the blocked domains point at a local focus page instead of the real site. That file needs administrator rights, which is why each block start and stop asks for approval once. The original file is restored when the block ends, and a browser using its own secure DNS can bypass a hosts file.">i</button>
+        </div>
         <p class="note" id="helperText">Checking…</p>
         <div class="row">
           <button class="btn btn-small" id="testElevation">Test permissions</button>
@@ -247,7 +336,11 @@
       </div>
 
       <div class="card">
-        <h2>Data</h2>
+        <div class="h-line">
+          <h2>Data</h2>
+          <button class="info" type="button" data-help-title="Data on this device"
+            data-help="Your site list, schedules, settings and session history live in one local JSON file in the app's config folder — nothing is sent anywhere. Show data folder opens that folder. Clear history only deletes the recorded sessions and statistics; your sites, schedules and hosts file are untouched.">i</button>
+        </div>
         <p class="note" id="dataSummary">No sessions recorded yet.</p>
         <button class="btn btn-danger btn-small" id="clearHistory">Clear history</button>
       </div>
@@ -291,6 +384,40 @@
 </div>
 
 <div class="toasts" id="toasts"></div>
+
+<!-- Passphrase dialog -->
+<div class="backdrop" id="passphraseDialog" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="passTitle">
+    <h2 id="passTitle">Passphrase to stop early</h2>
+    <p class="note">
+      You turned on “Require the passphrase to stop early”. Type <strong id="passTarget">10,000</strong>
+      keystrokes to lift the current block. Leave the block alone and it stops by itself when the
+      countdown ends — you never need this to get out.
+    </p>
+    <textarea id="passInput" rows="4" spellcheck="false" placeholder="Just start typing…"></textarea>
+    <div class="pass-progress"><span id="passBar"></span></div>
+    <p class="note" id="passCount">0 / 10,000 keystrokes</p>
+    <p class="note" id="passHint">Type anything — the text is not saved or checked, only counted.</p>
+    <div class="dialog-actions">
+      <span class="spacer"></span>
+      <button class="btn" id="passCancel">Keep blocking</button>
+      <button class="btn btn-danger" id="passConfirm" disabled>Stop block</button>
+    </div>
+  </div>
+</div>
+
+<!-- Help dialog -->
+<div class="backdrop" id="helpDialog" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+    <h2 id="helpTitle">What is this?</h2>
+    <p class="note help-body" id="helpBody"></p>
+    <div class="dialog-actions">
+      <span class="spacer"></span>
+      <button class="btn btn-primary" id="helpClose">Got it</button>
+    </div>
+  </div>
+</div>
+
 <script src="app.js"></script>
 </body>
 </html>
