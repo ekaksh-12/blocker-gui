@@ -1064,6 +1064,14 @@ function wire() {
     toast("History cleared.");
   });
 
+  $("openDataFolder").addEventListener("click", async () => {
+    try {
+      await invoke("open_data_folder");
+    } catch (error) {
+      toast(typeof error === "string" ? error : "Could not open the data folder.", true);
+    }
+  });
+
   $("setupDismiss").addEventListener("click", () => {
     $("setupBanner").hidden = true;
   });

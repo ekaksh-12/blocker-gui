@@ -12,7 +12,7 @@ pub use blocker::{
     save_passphrase_required, set_block, set_unblock, spawn_detached, wait_unlock,
 };
 pub use hosts::{
-    Mode, add_domain, apply, apply_block, apply_domains, clean_block, is_blocked, list_domains,
-    load_domains, normalize_domain, remove_domain, render_blacklist, render_whitelist,
+    Mode, add_domain, apply, clean_block, is_blocked, list_domains, load_domains, normalize_domain,
+    remove_domain, render_blacklist, render_whitelist,
 };
 pub use permissions::{lock, unlock};

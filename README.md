@@ -18,6 +18,11 @@
 
 ## What it does
 
+> **Credit:** Blocker is a fork of [Lmpkessels/blocker](https://github.com/Lmpkessels/blocker) by
+> Luuk Kessels. The original Rust CLI, its hosts-file writing, the domain handling and the
+> 10,000-keystroke unblock all come from that project — this fork adds the desktop app, schedules,
+> allow-list mode and the rest of the list below. Licensed MIT, like the original.
+
 Blocker writes a clearly marked section into your hosts file so every site on your list resolves
 to `127.0.0.1` while a block is running. Unlike a browser extension it applies to *every* browser,
 and to apps that use the system resolver.
@@ -51,6 +56,11 @@ all three on GitHub Actions:
 | --- | --- | --- |
 | Windows 10/11 | `Blocker_*_x64-setup.exe` | NSIS installer. Approve the UAC prompt when a block starts. |
 | Linux | `Blocker_*_amd64.AppImage` | `chmod +x` and run. A `.deb` is published alongside it. |
+
+The downloads contain the desktop app, which embeds the whole engine (hosts writing, both modes,
+the domain feed and the focus-page servers). The standalone `blocker` CLI is not bundled — build it
+with `cargo build --release` and copy `target/release/blocker` somewhere on your `PATH` if you want
+it; every command it offers is also available in the app, including `kill` from the desktop binary.
 | macOS 10.15+ | `Blocker_*_universal.dmg` | Universal (Apple Silicon + Intel). Approve the admin prompt when a block starts. |
 
 The workflow targets are `ubuntu-22.04`, `windows-latest` and `macos-latest`; see

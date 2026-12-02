@@ -114,16 +114,6 @@ pub fn apply(mode: Mode, domains: &[String]) -> io::Result<()> {
     write_hosts(&content)
 }
 
-/// Block every configured domain (reads the state directory list).
-pub fn apply_block() -> io::Result<()> {
-    apply(Mode::Blacklist, &load_domains())
-}
-
-/// Block an explicit list of domains, persisting it as the configured list.
-pub fn apply_domains(domains: &[String]) -> io::Result<()> {
-    apply(Mode::Blacklist, domains)
-}
-
 /// Blacklist mode: block each listed domain and its `www.` variant.
 pub fn render_blacklist(domains: &[String]) -> String {
     let mut out = current_base();
