@@ -1,10 +1,42 @@
 use std::fs;
 use std::io;
 
+use clap::ValueEnum;
+
 use crate::paths;
 
 pub const START_MARKER: &str = "# BLOCKER START";
 pub const END_MARKER: &str = "# BLOCKER END";
+
+/// How the site list is interpreted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Mode {
+    /// The listed sites are blocked, everything else works.
+    Blacklist,
+    /// Only the listed sites work; the rest of the popular web is blocked.
+    Whitelist,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Blacklist => "blacklist",
+            Mode::Whitelist => "whitelist",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "blacklist" | "block" => Some(Mode::Blacklist),
+            "whitelist" | "allow" => Some(Mode::Whitelist),
+            _ => None,
+        }
+    }
+}
+
+/// The 100,000 most visited domains, used to approximate "block everything
+/// except the allow list" on top of a hosts file (which has no wildcards).
+pub const WHITELIST_BASE: &str = include_str!("../assets/whitelist-base.txt");
 
 /// Normalise user input such as `https://www.YouTube.com/watch?v=1` into `youtube.com`.
 pub fn normalize_domain(input: &str) -> Option<String> {
@@ -35,7 +67,7 @@ pub fn normalize_domain(input: &str) -> Option<String> {
     Some(value)
 }
 
-/// Domains currently configured for blocking.
+/// Domains currently configured for blocking (or allowing, in whitelist mode).
 pub fn load_domains() -> Vec<String> {
     fs::read_to_string(paths::domains_path())
         .unwrap_or_default()
@@ -72,36 +104,88 @@ pub fn list_domains() {
     }
 }
 
-/// The hosts content with our managed section appended.
-pub fn render_block(domains: &[String]) -> String {
-    let mut out = strip_block(&fs::read_to_string(paths::hosts_path()).unwrap_or_default());
+/// Write the hosts section for the given mode.
+pub fn apply(mode: Mode, domains: &[String]) -> io::Result<()> {
+    save_domains(domains)?;
+    let content = match mode {
+        Mode::Blacklist => render_blacklist(domains),
+        Mode::Whitelist => render_whitelist(domains),
+    };
+    write_hosts(&content)
+}
+
+/// Block every configured domain (reads the state directory list).
+pub fn apply_block() -> io::Result<()> {
+    apply(Mode::Blacklist, &load_domains())
+}
+
+/// Block an explicit list of domains, persisting it as the configured list.
+pub fn apply_domains(domains: &[String]) -> io::Result<()> {
+    apply(Mode::Blacklist, domains)
+}
+
+/// Blacklist mode: block each listed domain and its `www.` variant.
+pub fn render_blacklist(domains: &[String]) -> String {
+    let mut out = current_base();
     out.push_str(START_MARKER);
     out.push('\n');
     for domain in domains {
-        out.push_str(&format!("127.0.0.1 {}\n", domain));
-        out.push_str(&format!("127.0.0.1 www.{}\n", domain));
+        let trimmed = domain.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("127.0.0.1 {}\n", trimmed));
+        out.push_str(&format!("127.0.0.1 www.{}\n", trimmed));
     }
     out.push_str(END_MARKER);
     out.push('\n');
     out
 }
 
-/// Block every configured domain (reads the state directory list).
-pub fn apply_block() -> io::Result<()> {
-    let domains = load_domains();
-    write_hosts(&render_block(&domains))
+/// Whitelist mode: block the popular-web feed except the allowed domains.
+///
+/// A hosts file cannot express "everything else", so this uses the top 100k
+/// domains as the universe of the web. Allowed domains keep resolving; any
+/// subdomain of an allowed domain stays open too.
+pub fn render_whitelist(allow: &[String]) -> String {
+    let mut out = current_base();
+    out.push_str(START_MARKER);
+    out.push('\n');
+
+    let allowed: Vec<String> = allow
+        .iter()
+        .map(|domain| domain.trim().to_ascii_lowercase())
+        .filter(|domain| !domain.is_empty())
+        .collect();
+    let suffixes: Vec<String> = allowed.iter().map(|domain| format!(".{}", domain)).collect();
+
+    for line in WHITELIST_BASE.lines() {
+        let domain = line.trim();
+        if domain.is_empty() || domain.starts_with('#') {
+            continue;
+        }
+        let is_allowed = allowed.iter().any(|entry| entry == domain)
+            || suffixes.iter().any(|suffix| domain.ends_with(suffix.as_str()));
+        if is_allowed {
+            continue;
+        }
+        out.push_str("127.0.0.1 ");
+        out.push_str(domain);
+        out.push('\n');
+    }
+
+    out.push_str(END_MARKER);
+    out.push('\n');
+    out
 }
 
-/// Block an explicit list of domains, persisting it as the configured list.
-pub fn apply_domains(domains: &[String]) -> io::Result<()> {
-    save_domains(domains)?;
-    write_hosts(&render_block(domains))
+fn current_base() -> String {
+    strip_block(&fs::read_to_string(paths::hosts_path()).unwrap_or_default())
 }
 
 /// Remove our managed section from the hosts file.
 pub fn clean_block() -> io::Result<()> {
-    let current = fs::read_to_string(paths::hosts_path()).unwrap_or_default();
-    write_hosts(&strip_block(&current))
+    write_hosts(&current_base())
 }
 
 /// True when the hosts file currently contains our managed section.
@@ -156,5 +240,45 @@ fn write_hosts(content: &str) -> io::Result<()> {
             let _ = fs::remove_file(&tmp);
             result
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blacklist_blocks_listed_and_www_variant() {
+        let rendered = render_blacklist(&["youtube.com".to_string()]);
+        assert!(rendered.contains("127.0.0.1 youtube.com\n"));
+        assert!(rendered.contains("127.0.0.1 www.youtube.com\n"));
+        assert!(rendered.contains(START_MARKER));
+        assert!(rendered.contains(END_MARKER));
+    }
+
+    #[test]
+    fn whitelist_keeps_allowed_domains_out_of_the_block() {
+        let allow = vec!["youtube.com".to_string(), "wikipedia.org".to_string()];
+        let rendered = render_whitelist(&allow);
+        for line in rendered.lines() {
+            let host = line.strip_prefix("127.0.0.1 ").unwrap_or("");
+            let is_allowed = host == "youtube.com"
+                || host.ends_with(".youtube.com")
+                || host == "wikipedia.org"
+                || host.ends_with(".wikipedia.org");
+            assert!(!is_allowed, "allowed domain leaked into the block list: {host}");
+        }
+        // a very popular domain we did not allow must be blocked
+        assert!(rendered.contains("127.0.0.1 facebook.com"));
+        assert!(rendered.lines().count() > 10_000);
+    }
+
+    #[test]
+    fn mode_parsing_round_trips() {
+        assert_eq!(Mode::parse("whitelist"), Some(Mode::Whitelist));
+        assert_eq!(Mode::parse("ALLOW"), Some(Mode::Whitelist));
+        assert_eq!(Mode::parse("blacklist"), Some(Mode::Blacklist));
+        assert_eq!(Mode::parse("nonsense"), None);
+        assert_eq!(Mode::Blacklist.as_str(), "blacklist");
     }
 }

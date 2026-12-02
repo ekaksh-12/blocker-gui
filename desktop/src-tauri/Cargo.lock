@@ -362,8 +362,6 @@ dependencies = [
  "crossterm",
  "rustls",
  "rustls-pemfile",
- "serde",
- "serde_json",
 ]
 
 [[package]]

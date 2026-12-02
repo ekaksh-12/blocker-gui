@@ -96,6 +96,27 @@ sudo blocker unblock             # 10,000 keystrokes to lift it early
 
 `blocker block 2 hour` also works, and `sudo blocker remove youtube.com` removes a domain.
 
+## Modes: blacklist vs allow-list
+
+Blocker can either deny a list of sites or permit only a list.
+
+```bash
+sudo blocker block 30 min                     # blacklist (default): block these sites
+sudo blocker block 30 min --mode whitelist    # allow-list: block everything except these
+```
+
+- **Blacklist** — the domains on your list are pointed at `127.0.0.1`, so only they are blocked.
+- **Allow-list** — the listed domains are left alone and every other domain is denied, using a
+  bundled list of the top 100,000 domains. The UI has a mode switch, and the app remembers the
+  last mode so the CLI and GUI always agree.
+
+**Limitation:** a hosts file has no wildcards. Allow-list mode is therefore an approximation:
+anything outside the bundled 100k list is not covered, and browsers using their own
+"secure DNS"/DoH resolver can bypass the hosts file entirely.
+
+The bundled allow-list seed data is derived from the
+[Majestic Million](https://majestic.com/reports/majestic-million), licensed CC-BY 3.0.
+
 ## Build from source
 
 Requirements: Rust (2024 edition), and for the desktop shell the [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/)

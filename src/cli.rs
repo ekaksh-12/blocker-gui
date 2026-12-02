@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 
 use crate::blocker::{Unit, set_block, set_unblock, show_status, wait_unlock};
-use crate::hosts::{add_domain, list_domains, normalize_domain, remove_domain};
+use crate::hosts::{Mode, add_domain, list_domains, normalize_domain, remove_domain};
 
 #[derive(Parser)]
 #[command(
@@ -23,8 +23,14 @@ enum Commands {
     Remove { domain: String },
     /// Print the domains in the block list
     List,
-    /// Block every listed domain for a duration
-    Block { amount: u64, unit: Unit },
+    /// Block for a duration. In whitelist mode the listed domains are the only
+    /// ones that stay reachable.
+    Block {
+        amount: u64,
+        unit: Unit,
+        #[arg(long, value_enum, default_value_t = Mode::Blacklist)]
+        mode: Mode,
+    },
     /// Lift the current block (requires the 10000 keystroke passphrase)
     Unblock,
     /// Show how long the current block has left
@@ -59,7 +65,7 @@ impl Cli {
                 }
             },
             Commands::List => list_domains(),
-            Commands::Block { amount, unit } => set_block(amount, unit),
+            Commands::Block { amount, unit, mode } => set_block(amount, unit, mode),
             Commands::Unblock => set_unblock(),
             Commands::Status => show_status(),
             Commands::WaitUnlock => wait_unlock(),

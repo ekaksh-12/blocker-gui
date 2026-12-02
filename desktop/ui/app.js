@@ -26,6 +26,7 @@ const DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 const state = {
   sites: [],
+  mode: "blacklist",
   settings: { ...DEFAULT_SETTINGS },
   schedules: [],
   history: [],
@@ -264,20 +265,44 @@ async function refreshStatus() {
 
 function renderStatus() {
   const sites = state.sites.length;
-  const words = `${sites} site${sites === 1 ? "" : "s"}`;
+  const allow = state.mode === "whitelist";
+  const words = allow
+    ? `${sites} allowed`
+    : `${sites} site${sites === 1 ? "" : "s"}`;
 
   $("statusDot").classList.toggle("is-blocking", block.active);
-  $("statusTitle").textContent = block.active ? "Blocking" : "Not blocking";
+  $("statusTitle").textContent = block.active
+    ? (allow ? "Allowing only your list" : "Blocking")
+    : "Not blocking";
   $("statusSub").textContent = block.active
     ? `${formatClock(block.remaining)} · ${words}`
     : `${words} ready`;
 
   $("blockSummary").textContent = block.active
-    ? `Blocking ${words} · ${formatClock(block.remaining)} left`
+    ? (allow
+      ? `Allow-only · ${words} · ${formatClock(block.remaining)} left`
+      : `Blocking ${words} · ${formatClock(block.remaining)} left`)
     : "Not blocking";
   $("stopBlockBtn").disabled = !block.active;
 
   $("setupBanner").hidden = block.ready;
+}
+
+function paintMode() {
+  const allow = state.mode === "whitelist";
+  document.querySelectorAll(".mode-btn").forEach((button) => {
+    button.classList.toggle("is-active", button.dataset.mode === state.mode);
+  });
+  $("sitesHint").textContent = allow
+    ? "Only these sites stay reachable while a block is active; the rest of the popular web is blocked."
+    : "Everything on this list is redirected to a local focus page while a block is active.";
+  $("packsRow").hidden = allow;
+  $("modeNote").hidden = !allow;
+  $("siteInput").placeholder = allow
+    ? "khanacademy.org"
+    : "instagram.com or https://youtube.com/feed";
+  renderSites();
+  renderStatus();
 }
 
 async function blockFor(seconds) {
@@ -289,7 +314,7 @@ async function blockFor(seconds) {
   if (block.active && block.remaining >= wanted - 5) return;
 
   try {
-    await invoke("apply_block", { seconds: wanted, sites: state.sites.slice() });
+    await invoke("apply_block", { seconds: wanted, sites: state.sites.slice(), mode: state.mode });
     toast(`Blocked for ${formatMinutes(wanted / 60)}`);
     await refreshStatus();
   } catch (error) {
@@ -535,7 +560,10 @@ function renderSites() {
     }
   }
 
-  $("siteCount").textContent = `${state.sites.length} site${state.sites.length === 1 ? "" : "s"}`;
+  const count = state.sites.length;
+  $("siteCount").textContent = state.mode === "whitelist"
+    ? `${count} allowed`
+    : `${count} site${count === 1 ? "" : "s"}`;
 }
 
 function addSite(raw) {
@@ -752,6 +780,18 @@ function wire() {
     event.preventDefault();
     if (addSite($("siteInput").value)) $("siteInput").value = "";
   });
+
+  document.querySelectorAll(".mode-btn").forEach((button) => {
+    button.addEventListener("click", () => {
+      if (state.mode === button.dataset.mode) return;
+      state.mode = button.dataset.mode;
+      save();
+      paintMode();
+      toast(state.mode === "whitelist"
+        ? "Allow-only mode: only your list stays reachable."
+        : "Block mode: your list is blocked.");
+    });
+  });
   document.querySelectorAll("[data-pack]").forEach((button) => {
     button.addEventListener("click", () => addPack(button.dataset.pack));
   });
@@ -803,7 +843,11 @@ function wire() {
 
   $("testElevation").addEventListener("click", async () => {
     try {
-      await invoke("apply_block", { seconds: 60, sites: state.sites.length ? state.sites : ["example.com"] });
+      await invoke("apply_block", {
+        seconds: 60,
+        sites: state.sites.length ? state.sites : ["example.com"],
+        mode: state.mode,
+      });
       toast("Permissions look good.");
       await refreshStatus();
     } catch (error) {
@@ -842,6 +886,7 @@ async function boot() {
     const loaded = await invoke("load_state");
     if (loaded) {
       state.sites = Array.isArray(loaded.sites) ? loaded.sites.filter(Boolean) : [];
+      state.mode = loaded.mode === "whitelist" ? "whitelist" : "blacklist";
       state.settings = { ...DEFAULT_SETTINGS, ...(loaded.settings || {}) };
       state.schedules = Array.isArray(loaded.schedules) ? loaded.schedules : [];
       state.history = Array.isArray(loaded.history) ? loaded.history : [];
@@ -857,7 +902,7 @@ async function boot() {
 
   loadSettingsIntoForm();
   renderTimer();
-  renderSites();
+  paintMode();
   renderSchedules();
   renderStats();
   renderSettingsExtras();

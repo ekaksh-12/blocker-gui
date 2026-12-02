@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
 
-use crate::hosts::{apply_domains, clean_block};
+use crate::hosts::{Mode, apply, clean_block};
 use crate::permissions::{lock, unlock};
 use crate::paths;
 
@@ -37,12 +37,26 @@ pub fn remaining_seconds() -> Option<u64> {
     armed_until().map(|at| at.saturating_sub(now_secs()))
 }
 
+/// Persisted mode, so the CLI follows whatever the desktop app last used.
+pub fn save_mode(mode: Mode) -> io::Result<()> {
+    fs::create_dir_all(paths::state_dir())?;
+    fs::write(paths::mode_path(), mode.as_str())
+}
+
+pub fn load_mode() -> Mode {
+    fs::read_to_string(paths::mode_path())
+        .ok()
+        .and_then(|raw| Mode::parse(&raw))
+        .unwrap_or(Mode::Blacklist)
+}
+
 /// Arm a block for `seconds`, writing the domain list, hosts section and the
 /// unlock timestamp. Must run with elevated rights.
-pub fn arm_block(seconds: u64, domains: &[String]) -> io::Result<()> {
+pub fn arm_block(seconds: u64, domains: &[String], mode: Mode) -> io::Result<()> {
     fs::create_dir_all(paths::state_dir())?;
     fs::write(paths::unlock_at_path(), (now_secs() + seconds).to_string())?;
-    apply_domains(domains)?;
+    save_mode(mode)?;
+    apply(mode, domains)?;
     lock()?;
     crate::server::ensure_certs();
     Ok(())
@@ -91,13 +105,13 @@ pub fn current_exe() -> PathBuf {
 }
 
 /// CLI entry point: block for a duration and start the detached watcher.
-pub fn set_block(amount: u64, unit: Unit) {
+pub fn set_block(amount: u64, unit: Unit, mode: Mode) {
     let seconds = match unit {
         Unit::Min => amount * 60,
         Unit::Hour => amount * 3600,
     };
 
-    if let Err(error) = arm_block(seconds, &crate::hosts::load_domains()) {
+    if let Err(error) = arm_block(seconds, &crate::hosts::load_domains(), mode) {
         eprintln!("Could not start the block: {}", error);
         eprintln!("Try running this command with elevated rights (sudo on Linux/macOS).");
         std::process::exit(1);

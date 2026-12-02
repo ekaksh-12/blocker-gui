@@ -149,7 +149,11 @@
     <section class="view" id="view-sites">
       <header class="view-head">
         <h1>Sites</h1>
-        <p>Everything here redirects to a local focus page while a block is active.</p>
+        <p id="sitesHint">Everything on this list is redirected to a local focus page while a block is active.</p>
+        <div class="mode-switch" role="group" aria-label="Block mode">
+          <button class="mode-btn is-active" data-mode="blacklist">Block these</button>
+          <button class="mode-btn" data-mode="whitelist">Allow only these</button>
+        </div>
       </header>
 
       <div class="card">
@@ -157,7 +161,7 @@
           <input type="text" id="siteInput" placeholder="instagram.com or https://youtube.com/feed" spellcheck="false" />
           <button class="btn btn-primary" type="submit">Add site</button>
         </form>
-        <div class="packs">
+        <div class="packs" id="packsRow">
           <span class="note">Add a pack:</span>
           <button class="chip" data-pack="social">Social</button>
           <button class="chip" data-pack="video">Video</button>
@@ -172,6 +176,11 @@
           <input type="search" id="siteFilter" placeholder="Filter sites" />
           <span class="count" id="siteCount">0 sites</span>
         </div>
+        <p class="note" id="modeNote" hidden>
+          Allow-only mode blocks the 100,000 most visited domains except the ones listed here,
+          because a hosts file cannot express “everything else”. Brand-new or obscure domains can
+          still slip through, and browsers with their own secure DNS may bypass it.
+        </p>
         <div class="list" id="siteList"></div>
       </div>
     </section>

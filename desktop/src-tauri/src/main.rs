@@ -62,6 +62,7 @@ struct Session {
 #[serde(rename_all = "camelCase", default)]
 struct AppState {
     sites: Vec<String>,
+    mode: String,
     settings: Settings,
     schedules: Vec<Schedule>,
     history: Vec<Session>,
@@ -72,6 +73,7 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             sites: Vec::new(),
+            mode: "blacklist".to_string(),
             settings: Settings::default(),
             schedules: Vec::new(),
             history: Vec::new(),
@@ -290,13 +292,22 @@ fn elevate(_args: &[String]) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn apply_block(seconds: u64, sites: Vec<String>) -> Result<(), String> {
+async fn apply_block(seconds: u64, sites: Vec<String>, mode: String) -> Result<(), String> {
     if seconds == 0 {
         return Err("Pick a block length first.".to_string());
     }
     if sites.is_empty() {
-        return Err("Add at least one site before blocking.".to_string());
+        return Err(if mode == "whitelist" {
+            "Add at least one site to allow before blocking.".to_string()
+        } else {
+            "Add at least one site before blocking.".to_string()
+        });
     }
+
+    let mode = match blocker::Mode::parse(&mode) {
+        Some(mode) => mode,
+        None => return Err("Unknown block mode.".to_string()),
+    };
 
     tauri::async_runtime::spawn_blocking(move || {
         let file = temp_domains_file(&sites)?;
@@ -304,6 +315,7 @@ async fn apply_block(seconds: u64, sites: Vec<String>) -> Result<(), String> {
             "apply".to_string(),
             seconds.to_string(),
             file.to_string_lossy().into_owned(),
+            mode.as_str().to_string(),
         ]);
         let _ = fs::remove_file(&file);
         result?;
@@ -379,8 +391,12 @@ fn run_elevated_helper(args: &[String]) -> i32 {
                 .filter(|line| !line.is_empty())
                 .map(str::to_string)
                 .collect();
+            let mode = args
+                .get(3)
+                .and_then(|value| blocker::Mode::parse(value))
+                .unwrap_or(blocker::Mode::Blacklist);
 
-            match blocker::arm_block(seconds, &domains) {
+            match blocker::arm_block(seconds, &domains, mode) {
                 Ok(()) => {
                     let exe = blocker::current_exe();
                     let _ = blocker::spawn_detached(&exe, &["--elevated", "wait"]);

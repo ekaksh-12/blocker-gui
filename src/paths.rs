@@ -38,6 +38,10 @@ pub fn unlock_at_path() -> PathBuf {
     state_dir().join("unlock_at")
 }
 
+pub fn mode_path() -> PathBuf {
+    state_dir().join("mode")
+}
+
 pub fn ca_cert_path() -> PathBuf {
     state_dir().join("ca.crt")
 }
