@@ -389,6 +389,20 @@ mod tests {
     }
 
     #[test]
+    fn whitelist_render_preserves_base_content() {
+        let base = "127.0.0.1 localhost\n".to_string();
+        let allow = vec!["example.com".to_string()];
+        let rendered = render_whitelist_with_base(&base, &allow);
+        assert!(rendered.starts_with(&base));
+        assert!(rendered.contains(START_MARKER));
+    }
+
+    #[test]
+    fn flush_dns_cache_does_not_panic() {
+        flush_dns_cache(); // should not panic
+    }
+
+    #[test]
     fn mode_parsing_round_trips() {
         assert_eq!(Mode::parse("whitelist"), Some(Mode::Whitelist));
         assert_eq!(Mode::parse("ALLOW"), Some(Mode::Whitelist));
