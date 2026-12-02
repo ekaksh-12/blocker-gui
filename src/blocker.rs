@@ -150,6 +150,9 @@ fn needs_more_keystrokes(armed: bool, required: bool, needed: u16, typed: u64) -
 pub fn arm_block(seconds: u64, domains: &[String], mode: Mode) -> io::Result<()> {
     fs::create_dir_all(paths::state_dir())?;
     fs::write(paths::unlock_at_path(), (now_secs() + seconds).to_string())?;
+    // Generate a unique session ID so an older watcher can never disarm a newer block.
+    let session_id = format!("{}-{}", now_secs(), std::process::id());
+    fs::write(paths::session_id_path(), &session_id)?;
     save_mode(mode)?;
     apply(mode, domains)?;
     lock()?;
@@ -162,6 +165,7 @@ pub fn disarm_block() -> io::Result<()> {
     unlock()?;
     clean_block()?;
     let _ = fs::remove_file(paths::unlock_at_path());
+    let _ = fs::remove_file(paths::session_id_path());
     Ok(())
 }
 
@@ -301,9 +305,19 @@ pub fn set_block(amount: u64, unit: Unit, mode: Mode) {
 
 /// Background watcher that lifts the block at the wall-clock unlock time.
 pub fn wait_unlock() {
+    // Capture our session ID at startup so we never disarm a newer block.
+    let my_session = std::fs::read_to_string(paths::session_id_path()).unwrap_or_default();
+
     let mut servers_started = false;
 
     loop {
+        // If a newer block has been armed, our session is stale — exit without disarming.
+        if !my_session.is_empty() {
+            let current = std::fs::read_to_string(paths::session_id_path()).unwrap_or_default();
+            if current != my_session {
+                break;
+            }
+        }
         let Some(unlock_at) = armed_until() else {
             break;
         };

@@ -38,6 +38,12 @@ pub fn unlock_at_path() -> PathBuf {
     state_dir().join("unlock_at")
 }
 
+/// Unique identifier for the currently armed session. Used to prevent an older
+/// watcher from disarming a newer block.
+pub fn session_id_path() -> PathBuf {
+    state_dir().join("session_id")
+}
+
 pub fn mode_path() -> PathBuf {
     state_dir().join("mode")
 }
