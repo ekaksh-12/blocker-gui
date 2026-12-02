@@ -310,6 +310,48 @@ mod tests {
     }
 
     #[test]
+    fn strip_block_returns_unchanged_on_unbalanced_start() {
+        let content = "127.0.0.1 localhost\n# BLOCKER START\n127.0.0.1 example.com\n";
+        assert_eq!(strip_block(content), content);
+    }
+
+    #[test]
+    fn strip_block_returns_unchanged_on_unbalanced_end() {
+        let content = "127.0.0.1 localhost\n127.0.0.1 example.com\n# BLOCKER END\n";
+        assert_eq!(strip_block(content), content);
+    }
+
+    #[test]
+    fn strip_block_strips_balanced_markers() {
+        let content = "127.0.0.1 localhost\n# BLOCKER START\n127.0.0.1 example.com\n# BLOCKER END\n";
+        let result = strip_block(content);
+        assert!(result.contains("127.0.0.1 localhost"));
+        assert!(!result.contains("127.0.0.1 example.com"));
+        assert!(!result.contains(START_MARKER));
+        assert!(!result.contains(END_MARKER));
+    }
+
+    #[test]
+    fn render_preserves_base_content() {
+        let base = "127.0.0.1 localhost\n".to_string();
+        let rendered = render_blacklist_with_base(&base, &["example.com".to_string()]);
+        assert!(rendered.starts_with(&base));
+        assert!(rendered.contains(START_MARKER));
+    }
+
+    #[test]
+    fn normalize_domain_rejects_malformed() {
+        assert!(normalize_domain("").is_none());
+        assert!(normalize_domain("a").is_none());
+        assert!(normalize_domain("no-tld").is_none());
+        assert!(normalize_domain("..evil.com").is_none());
+        assert!(normalize_domain("evil..com").is_none());
+        assert!(normalize_domain("evil.com/").is_some()); // trailing slash stripped
+        assert!(normalize_domain("https://evil.com/path").unwrap() == "evil.com");
+        assert!(normalize_domain("www.EVIL.COM").unwrap() == "evil.com");
+    }
+
+    #[test]
     fn mode_parsing_round_trips() {
         assert_eq!(Mode::parse("whitelist"), Some(Mode::Whitelist));
         assert_eq!(Mode::parse("ALLOW"), Some(Mode::Whitelist));
