@@ -367,6 +367,10 @@ pub fn set_unblock() {
     let mut count = 0u16;
     loop {
         if let Ok(Event::Key(event)) = read() {
+            // Only count genuine key presses, not OS key-repeat events.
+            if event.kind != crossterm::event::KeyEventKind::Press {
+                continue;
+            }
             match event.code {
                 KeyCode::Enter => {}
                 KeyCode::Char(_) => {

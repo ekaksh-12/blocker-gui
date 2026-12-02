@@ -334,9 +334,18 @@ async function blockFor(seconds) {
 
 async function stopBlock() {
   if (!block.active && !block.stale) return;
+  // Re-read the privileged flag so a stale in-memory value can never bypass
+  // the gate: the hosts-file state is the source of truth.
+  let required = state.settings.requirePassphrase;
+  try {
+    required = (await invoke("passphrase_required")) === true;
+    state.settings.requirePassphrase = required;
+  } catch (error) {
+    /* keep the cached value if the bridge hiccups */
+  }
   // A block whose deadline already passed is not being cut short, so the
   // passphrase only guards a block that is still counting down.
-  if (block.active && state.settings.requirePassphrase) {
+  if (block.active && required) {
     openPassphrase();
     return;
   }
@@ -946,9 +955,14 @@ function wire() {
       closePassphrase();
       return;
     }
-    if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    // Only count a genuine, individual key press — never a key held down,
+    // which the browser reports as repeated keydown events.
+    if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey && !event.repeat) {
       passphrase.typed += 1;
       paintPassphrase();
+      // Keep the field empty so it can't accumulate a huge string or be
+      // submitted; the count is what matters, not the text.
+      $("passInput").value = "";
     }
   });
   $("passInput").addEventListener("paste", (event) => {
