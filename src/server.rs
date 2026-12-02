@@ -1,107 +1,15 @@
-use std::fs;
-use std::io::{BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
-use std::process::Command;
-use std::sync::Arc;
 use std::time::Duration;
 
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
-use crate::hosts::load_domains;
-use crate::paths;
+/// Certificate generation removed: Blocker no longer creates a local CA or
+/// server certificates. HTTPS sites are redirected to the HTTP block page on
+/// port 80 by the hosts file entry; no certificate trust is required.
+pub fn ensure_certs() {}
 
-fn as_str(path: std::path::PathBuf) -> String {
-    path.to_string_lossy().into_owned()
-}
 
-/// Generate the local Root CA (once) and a SAN server certificate covering all blocked domains.
-/// Silently does nothing when `openssl` is unavailable or the state directory is not writable.
-pub fn ensure_certs() {
-    let state_dir = paths::state_dir();
-    if fs::create_dir_all(&state_dir).is_err() {
-        return;
-    }
-
-    let ca_cert = as_str(paths::ca_cert_path());
-    let ca_key = as_str(paths::ca_key_path());
-    let server_cert = as_str(paths::server_cert_path());
-    let server_key = as_str(paths::server_key_path());
-    let san_conf = as_str(paths::san_conf_path());
-
-    if !Path::new(&ca_cert).exists() || !Path::new(&ca_key).exists() {
-        let _ = Command::new("openssl")
-            .args([
-                "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                "-keyout", &ca_key,
-                "-out", &ca_cert,
-                "-days", "3650",
-                "-subj", "/CN=Blocker Local CA",
-            ])
-            .output();
-    }
-
-    let mut san = String::from(
-        "[req]\n\
-         distinguished_name = dn\n\
-         req_extensions = v3_req\n\
-         prompt = no\n\
-         [dn]\n\
-         CN = blocker.local\n\
-         [v3_req]\n\
-         subjectAltName = @alt_names\n\
-         [alt_names]\n\
-         DNS.1 = localhost\n\
-         IP.1 = 127.0.0.1\n",
-    );
-
-    let mut idx = 2;
-    for d in load_domains() {
-        let trimmed = d.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        san.push_str(&format!("DNS.{} = {}\n", idx, trimmed));
-        idx += 1;
-        san.push_str(&format!("DNS.{} = www.{}\n", idx, trimmed));
-        idx += 1;
-    }
-
-    if fs::write(&san_conf, &san).is_err() {
-        return;
-    }
-
-    let csr_path = as_str(state_dir.join("server.csr"));
-    let ok_req = Command::new("openssl")
-        .args([
-            "req", "-new", "-newkey", "rsa:2048", "-nodes",
-            "-keyout", &server_key,
-            "-out", &csr_path,
-            "-config", &san_conf,
-        ])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-
-    if ok_req {
-        let _ = Command::new("openssl")
-            .args([
-                "x509", "-req",
-                "-in", &csr_path,
-                "-CA", &ca_cert,
-                "-CAkey", &ca_key,
-                "-CAcreateserial",
-                "-out", &server_cert,
-                "-days", "365",
-                "-extensions", "v3_req",
-                "-extfile", &san_conf,
-            ])
-            .output();
-        let _ = fs::remove_file(&csr_path);
-    }
-}
-
-/// Start HTTP (port 80) and HTTPS (port 443) block-page servers in background threads.
+/// Start the HTTP (port 80) block-page server in a background thread.
 pub fn start_block_servers() {
     std::thread::spawn(|| {
         if let Ok(listener) = TcpListener::bind("127.0.0.1:80") {
@@ -110,54 +18,12 @@ pub fn start_block_servers() {
             }
         }
     });
-
-    if let Some(tls_config) = load_tls_config() {
-        std::thread::spawn(move || {
-            if let Ok(listener) = TcpListener::bind("127.0.0.1:443") {
-                for stream in listener.incoming().flatten() {
-                    let cfg = Arc::clone(&tls_config);
-                    std::thread::spawn(move || handle_tls(stream, cfg));
-                }
-            }
-        });
-    }
-}
-
-fn load_tls_config() -> Option<Arc<ServerConfig>> {
-    let cert_file = fs::File::open(paths::server_cert_path()).ok()?;
-    let key_file = fs::File::open(paths::server_key_path()).ok()?;
-
-    let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
-        .filter_map(Result::ok)
-        .collect();
-    if certs.is_empty() {
-        return None;
-    }
-
-    let key = rustls_pemfile::private_key(&mut BufReader::new(key_file)).ok()??;
-
-    let config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .ok()?;
-
-    Some(Arc::new(config))
 }
 
 fn handle_plain(mut stream: TcpStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     serve_http(&mut stream);
-}
-
-fn handle_tls(stream: TcpStream, config: Arc<ServerConfig>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let Ok(conn) = ServerConnection::new(config) else {
-        return;
-    };
-    let mut tls = StreamOwned::new(conn, stream);
-    serve_http(&mut tls);
 }
 
 fn serve_http<S: Read + Write>(stream: &mut S) {

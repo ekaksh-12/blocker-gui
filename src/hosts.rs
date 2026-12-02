@@ -107,16 +107,17 @@ pub fn list_domains() {
 /// Write the hosts section for the given mode.
 pub fn apply(mode: Mode, domains: &[String]) -> io::Result<()> {
     save_domains(domains)?;
+    let base = current_base()?;
     let content = match mode {
-        Mode::Blacklist => render_blacklist(domains),
-        Mode::Whitelist => render_whitelist(domains),
+        Mode::Blacklist => render_blacklist_with_base(&base, domains),
+        Mode::Whitelist => render_whitelist_with_base(&base, domains),
     };
     write_hosts(&content)
 }
 
 /// Blacklist mode: block each listed domain and its `www.` variant.
-pub fn render_blacklist(domains: &[String]) -> String {
-    let mut out = current_base();
+pub fn render_blacklist_with_base(base: &str, domains: &[String]) -> String {
+    let mut out = base.to_string();
     out.push_str(START_MARKER);
     out.push('\n');
     for domain in domains {
@@ -137,8 +138,8 @@ pub fn render_blacklist(domains: &[String]) -> String {
 /// A hosts file cannot express "everything else", so this uses the top 100k
 /// domains as the universe of the web. Allowed domains keep resolving; any
 /// subdomain of an allowed domain stays open too.
-pub fn render_whitelist(allow: &[String]) -> String {
-    let mut out = current_base();
+pub fn render_whitelist_with_base(base: &str, allow: &[String]) -> String {
+    let mut out = base.to_string();
     out.push_str(START_MARKER);
     out.push('\n');
 
@@ -169,13 +170,17 @@ pub fn render_whitelist(allow: &[String]) -> String {
     out
 }
 
-fn current_base() -> String {
-    strip_block(&fs::read_to_string(paths::hosts_path()).unwrap_or_default())
+/// Read the hosts file and strip our managed section. Returns an error if the
+/// file cannot be read, so we never silently treat an unreadable file as empty.
+fn current_base() -> io::Result<String> {
+    let content = fs::read_to_string(paths::hosts_path())?;
+    Ok(strip_block(&content))
 }
 
 /// Remove our managed section from the hosts file.
 pub fn clean_block() -> io::Result<()> {
-    write_hosts(&current_base())
+    let base = current_base()?;
+    write_hosts(&base)
 }
 
 /// True when the hosts file currently contains our managed section.
@@ -186,7 +191,32 @@ pub fn is_blocked() -> bool {
 }
 
 /// Replace our section (if any) by everything outside the markers.
+///
+/// If markers are unbalanced (a START without a matching END, or vice versa),
+/// the content is returned unchanged so we never silently discard data.
 fn strip_block(content: &str) -> String {
+    // First pass: check that every START has a matching END.
+    let mut depth = 0i32;
+    let mut balanced = true;
+    for line in content.lines() {
+        match line.trim() {
+            START_MARKER => depth += 1,
+            END_MARKER => {
+                depth -= 1;
+                if depth < 0 {
+                    balanced = false;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !balanced || depth != 0 {
+        // Unbalanced markers — return content unchanged to avoid data loss.
+        return content.to_string();
+    }
+
+    // Second pass: strip the managed section.
     let mut out = String::new();
     let mut skip = false;
 
@@ -212,22 +242,38 @@ fn strip_block(content: &str) -> String {
 }
 
 /// Write the hosts file via a temporary file so a failure never leaves a
-/// half-written file behind.
+/// half-written file behind. Preserves the original file's permissions.
 fn write_hosts(content: &str) -> io::Result<()> {
     let target = paths::hosts_path();
+
+    // Create a backup of the current hosts file before overwriting.
+    let backup = paths::state_dir().join("hosts.backup");
+    let _ = fs::create_dir_all(paths::state_dir());
+    if target.exists() {
+        let _ = fs::copy(&target, &backup);
+    }
+
+    // Preserve original file metadata.
+    let original_perms = fs::metadata(&target).ok().map(|m| m.permissions());
+
     let tmp = target.with_file_name("hosts.blocker-tmp");
 
-    if fs::write(&tmp, content).is_err() {
-        // Some platforms refuse a temp file next to hosts when only the file
-        // itself is writable; fall back to writing in place.
-        return fs::write(&target, content);
+    fs::write(&tmp, content)?;
+
+    // Apply original permissions to the temp file before renaming.
+    if let Some(ref perms) = original_perms {
+        let _ = fs::set_permissions(&tmp, perms.clone());
     }
 
     match fs::rename(&tmp, &target) {
         Ok(()) => Ok(()),
         Err(_) => {
+            // Rename failed (e.g., cross-device); fall back to in-place write.
             let result = fs::write(&target, content);
             let _ = fs::remove_file(&tmp);
+            if let Some(ref perms) = original_perms {
+                let _ = fs::set_permissions(&target, perms.clone());
+            }
             result
         }
     }
@@ -239,7 +285,7 @@ mod tests {
 
     #[test]
     fn blacklist_blocks_listed_and_www_variant() {
-        let rendered = render_blacklist(&["youtube.com".to_string()]);
+        let rendered = render_blacklist_with_base("", &["youtube.com".to_string()]);
         assert!(rendered.contains("127.0.0.1 youtube.com\n"));
         assert!(rendered.contains("127.0.0.1 www.youtube.com\n"));
         assert!(rendered.contains(START_MARKER));
@@ -249,7 +295,7 @@ mod tests {
     #[test]
     fn whitelist_keeps_allowed_domains_out_of_the_block() {
         let allow = vec!["youtube.com".to_string(), "wikipedia.org".to_string()];
-        let rendered = render_whitelist(&allow);
+        let rendered = render_whitelist_with_base("", &allow);
         for line in rendered.lines() {
             let host = line.strip_prefix("127.0.0.1 ").unwrap_or("");
             let is_allowed = host == "youtube.com"

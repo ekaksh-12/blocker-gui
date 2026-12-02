@@ -269,6 +269,9 @@ pub fn set_block(amount: u64, unit: Unit, mode: Mode) {
             "warning: could not start the auto-unlock watcher: {}",
             error
         );
+        eprintln!("Rolling back the block since the watcher could not start.");
+        let _ = disarm_block();
+        std::process::exit(1);
     }
 
     let label = match unit {
@@ -291,7 +294,15 @@ pub fn wait_unlock() {
         };
 
         if now_secs() >= unlock_at {
-            let _ = disarm_block();
+            // Retry disarm on failure instead of silently giving up.
+            for attempt in 0..5 {
+                if disarm_block().is_ok() {
+                    break;
+                }
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
             break;
         }
 

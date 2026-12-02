@@ -349,6 +349,7 @@ async fn apply_block(seconds: u64, sites: Vec<String>, mode: String) -> Result<(
             file.to_string_lossy().into_owned(),
             mode.as_str().to_string(),
         ]);
+        // Only remove the temp file AFTER the elevated helper has finished.
         let _ = fs::remove_file(&file);
         result?;
         wait_until(true)
@@ -489,15 +490,24 @@ fn run_elevated_helper(args: &[String]) -> i32 {
                 .get(1)
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(0);
-            let domains = args
-                .get(2)
-                .and_then(|path| fs::read_to_string(path).ok())
-                .unwrap_or_default();
+            // On Windows, ShellExecuteW does not wait for the helper to finish,
+            // so the temp file may not exist yet. Retry for a few seconds.
+            let domains_path = args.get(2).cloned().unwrap_or_default();
+            let mut domains = String::new();
+            for _ in 0..20 {
+                if let Ok(content) = fs::read_to_string(&domains_path) {
+                    domains = content;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            // Validate every domain at the privileged boundary — never trust
+            // the frontend. Drop anything that is not a well-formed domain.
             let domains: Vec<String> = domains
                 .lines()
                 .map(str::trim)
                 .filter(|line| !line.is_empty())
-                .map(str::to_string)
+                .filter_map(|line| blocker::hosts::normalize_domain(line))
                 .collect();
             let mode = args
                 .get(3)

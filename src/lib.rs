@@ -13,6 +13,6 @@ pub use blocker::{
 };
 pub use hosts::{
     Mode, add_domain, apply, clean_block, is_blocked, list_domains, load_domains, normalize_domain,
-    remove_domain, render_blacklist, render_whitelist,
+    remove_domain, render_blacklist_with_base, render_whitelist_with_base,
 };
 pub use permissions::{lock, unlock};
