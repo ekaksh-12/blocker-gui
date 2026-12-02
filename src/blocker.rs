@@ -84,6 +84,14 @@ pub fn load_mode() -> Mode {
 
 /// Remember whether an early stop needs the keystroke passphrase.
 pub fn save_passphrase_required(required: bool) -> io::Result<()> {
+    // Prevent passphrase changes while a block is active so an armed session
+    // cannot be weakened mid-block.
+    if remaining_seconds().map(|left| left > 0).unwrap_or(false) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Passphrase settings cannot be changed while a block is active.",
+        ));
+    }
     fs::create_dir_all(paths::state_dir())?;
     fs::write(paths::passphrase_path(), if required { "1" } else { "0" })
 }
@@ -96,6 +104,13 @@ pub fn passphrase_required() -> bool {
 
 /// Remember how many keystrokes the passphrase needs.
 pub fn save_passphrase_len(len: u16) -> io::Result<()> {
+    // Prevent passphrase changes while a block is active.
+    if remaining_seconds().map(|left| left > 0).unwrap_or(false) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Passphrase length cannot be changed while a block is active.",
+        ));
+    }
     fs::create_dir_all(paths::state_dir())?;
     let len = len.clamp(PASSPHRASE_LEN_MIN, PASSPHRASE_LEN_MAX);
     fs::write(paths::passphrase_len_path(), len.to_string())

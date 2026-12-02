@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="desktop/icons/icon.png" width="92" alt="Blocker icon" />
+  <img src="desktop/src-tauri/icons/icon.png" width="92" alt="Blocker icon" />
   <h1>Blocker</h1>
   <p>
     A pomodoro timer, recurring focus windows and a managed site list — all backed by your
@@ -8,8 +8,8 @@
 </div>
 
 <p align="center">
-  <a href="../../actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/ekaksh/blocker/ci.yml?branch=main&label=CI" /></a>
-  <a href="../../releases"><img alt="Release" src="https://img.shields.io/github/v/release/ekaksh/blocker?label=release" /></a>
+  <a href="../../actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/ekaksh-12/blocker/ci.yml?branch=main&label=CI" /></a>
+  <a href="../../releases"><img alt="Release" src="https://img.shields.io/github/v/release/ekaksh-12/blocker?label=release" /></a>
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg" />
   <img alt="Built with Rust" src="https://img.shields.io/badge/rust-2024%20edition-orange" />
 </p>

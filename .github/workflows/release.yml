@@ -65,7 +65,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          find desktop/src-tauri/target -type f \
+          find desktop/src-tauri/target -path "*/bundle/*" -type f \
             \( -name "*.AppImage" -o -name "*.deb" -o -name "*.rpm" \
                -o -name "*-setup.exe" -o -name "*.msi" -o -name "*.dmg" \) \
             -exec cp {} dist/ \;

@@ -127,6 +127,10 @@ pub fn render_blacklist_with_base(base: &str, domains: &[String]) -> String {
         }
         out.push_str(&format!("127.0.0.1 {}\n", trimmed));
         out.push_str(&format!("127.0.0.1 www.{}\n", trimmed));
+        // Common subdomain variants (hosts files have no wildcards).
+        for prefix in ["m.", "mobile.", "app."] {
+            out.push_str(&format!("127.0.0.1 {}{}\n", prefix, trimmed));
+        }
     }
     out.push_str(END_MARKER);
     out.push('\n');
