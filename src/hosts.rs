@@ -108,11 +108,14 @@ pub fn list_domains() {
 pub fn apply(mode: Mode, domains: &[String]) -> io::Result<()> {
     save_domains(domains)?;
     let base = current_base()?;
-    let content = match mode {
+        let content = match mode {
         Mode::Blacklist => render_blacklist_with_base(&base, domains),
         Mode::Whitelist => render_whitelist_with_base(&base, domains),
     };
-    write_hosts(&content)
+
+    let result = write_hosts(&content);
+    flush_dns_cache();
+    result
 }
 
 /// Blacklist mode: block each listed domain and its `www.` variant.
@@ -184,7 +187,9 @@ fn current_base() -> io::Result<String> {
 /// Remove our managed section from the hosts file.
 pub fn clean_block() -> io::Result<()> {
     let base = current_base()?;
-    write_hosts(&base)
+    let result = write_hosts(&base);
+    flush_dns_cache();
+    result
 }
 
 /// True when the hosts file currently contains our managed section.
@@ -280,6 +285,34 @@ fn write_hosts(content: &str) -> io::Result<()> {
             }
             result
         }
+    }
+}
+
+/// Best-effort DNS cache flush so hosts-file changes take effect immediately.
+pub fn flush_dns_cache() {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("resolvectl")
+            .arg("flush-caches")
+            .output();
+        let _ = std::process::Command::new("systemd-resolve")
+            .arg("--flush-caches")
+            .output();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("dscacheutil")
+            .arg("-flushcache")
+            .output();
+        let _ = std::process::Command::new("killall")
+            .args(["-HUP", "mDNSResponder"])
+            .output();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("ipconfig")
+            .arg("/flushdns")
+            .output();
     }
 }
 
