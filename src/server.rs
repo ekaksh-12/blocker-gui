@@ -4,8 +4,12 @@ use std::time::Duration;
 
 
 /// Certificate generation removed: Blocker no longer creates a local CA or
-/// server certificates. HTTPS sites are redirected to the HTTP block page on
-/// port 80 by the hosts file entry; no certificate trust is required.
+/// server certificates, so nothing needs to be trusted.
+///
+/// This server only answers plain HTTP on port 80. A hosts file changes name
+/// resolution, not protocol or port, so an `https://` request still goes to
+/// 127.0.0.1:443 and fails to connect instead of showing this page. Blocking
+/// still works; only the custom page is limited to HTTP sites.
 pub fn ensure_certs() {}
 
 

@@ -34,8 +34,9 @@ and to apps that use the system resolver.
 - **Site management** — paste any URL and Blocker normalises it, or add a whole pack (social,
   video, chat, shopping, news) in one go.
 - **Progress** — daily/weekly totals, a seven-day chart, streaks and recent sessions.
-- **A focus page** — blocked requests land on a local page with a live countdown instead of a
-  connection error.
+- **A focus page** — blocked plain-HTTP requests land on a local page with a live countdown
+  instead of a connection error. A hosts file cannot change the protocol or port, so `https://`
+  sites are simply blocked (the browser shows its own connection error).
 - **Plain blocks** — *Block right now* arms a block for a preset or a length you type, with no
   pomodoro involved.
 - **Emergency escape hatch** — the CLI keeps the keystroke passphrase (10,000 by default), and
@@ -70,7 +71,8 @@ The workflow targets are `ubuntu-22.04`, `windows-latest` and `macos-latest`; se
 
 1. The UI asks for a length (timer, schedule window or a quick chip).
 2. The privileged helper — `pkexec` on Linux, `osascript … with administrator privileges` on
-   macOS, `ShellExecuteW("runas")` on Windows — re-launches the app in a headless helper mode.
+   macOS, `ShellExecuteExW("runas")` on Windows — re-launches the app in a headless helper mode.
+   The caller waits for it to exit and checks its exit code before reporting success.
 3. The helper writes `/etc/blocker/unlock_at` (or `C:\ProgramData\Blocker\unlock_at`), rewrites
    the marked hosts section, and starts a detached watcher.
 4. The watcher lifts the block at the wall-clock unlock time even if you quit the app, and the UI
@@ -85,8 +87,16 @@ Only the marked region is touched:
 # BLOCKER END
 ```
 
-On Linux and macOS the hosts file is also set read-only (`0444`) while a block runs. Windows has
-no equivalent bit, so there it is left as-is.
+Blocker never changes the hosts file's permissions or ownership and never writes it in place: the
+new content goes to a temp file in the same directory and is renamed over the original, so a
+failure leaves the file untouched. File mode and (on Unix) owner/group are carried over.
+
+Before the first write of a session, a verified copy of the clean hosts file is kept at
+`/etc/blocker/hosts.original`. It is not rewritten while a block runs, so it always holds the
+file as it was before the block. It is deleted once a restore succeeds.
+
+If a managed section is ever damaged (a missing or duplicated marker), cleanup fails loudly
+instead of silently reporting success, and `sudo blocker repair` removes the damaged section.
 
 ## The app
 
@@ -122,7 +132,7 @@ You are never trapped by a block: every block has a timer and ends on its own, a
 stops the app and clears everything it changed:
 
 ```bash
-sudo ./Blocker_0.2.0_amd64.AppImage kill    # AppImage
+sudo ./Blocker_*_amd64.AppImage kill        # AppImage
 sudo /usr/bin/blocker-desktop kill          # installed .deb
 sudo blocker kill                           # the CLI, if you built it
 ```
@@ -135,7 +145,7 @@ sudo blocker kill                           # the CLI, if you built it
 sudo /Applications/Blocker.app/Contents/MacOS/Blocker kill   # macOS
 ```
 
-It restores the original hosts file, unlocks it, drops the deadline so nothing re-arms, and stops
+It restores the original hosts file, drops the deadline so nothing re-arms, and stops
 the Blocker window. It deliberately does **not** ask for the passphrase — it is the way out when the
 GUI is misbehaving. The leftover watcher process notices the missing deadline and exits within a few
 seconds, which also closes the local focus-page servers.
@@ -192,7 +202,7 @@ cargo tauri build
 src/                 core: hosts editing, block lifecycle, focus-page server, CLI
 desktop/ui/          the UI (plain HTML/CSS/JS, no bundler)
 desktop/src-tauri/   Tauri shell: state, elevation, notifications, autostart
-tests/               domain normalisation tests
+tests/               domain normalisation and block-lifecycle tests
 .github/workflows/   CI and the multi-platform release
 ```
 
@@ -204,8 +214,12 @@ tests/               domain normalisation tests
   admin dialog.
 - **Linux** — elevation uses `pkexec`; a polkit agent must be running (any desktop environment has
   one). Passwordless `sudo` is used as a fallback.
-- **The focus page** needs `openssl` to mint a local certificate and permission to bind ports 80/443.
-  When either is unavailable the block still works, blocked requests just fail to connect as before.
+- **The focus page** is plain HTTP on port 80 only, and needs permission to bind that port. When
+  it is unavailable the block still works; blocked requests just fail to connect. HTTPS sites never
+  show the page, because a hosts file cannot redirect port 443.
+- **Recovery** — the unlock watcher retries a failed restore every 15 seconds and records the last
+  error in `/etc/blocker/recovery_error` (shown in the app and by `blocker status`). If you ever
+  need to intervene by hand, `/etc/blocker/hosts.original` is the pre-block file.
 - **Schedules only fire while the app is running** — enable *Launch at login* in Settings.
 
 ## License

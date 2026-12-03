@@ -42,7 +42,7 @@ const timer = {
   deadline: 0,
 };
 
-const block = { active: false, remaining: 0, ready: true, stale: false };
+const block = { active: false, remaining: 0, ready: true, stale: false, mode: "blacklist", sites: [], endsAt: 0, error: null };
 
 /* Early exit: the keystroke count comes from Rust so the CLI and the GUI always
    agree. Typing is counted, never stored or verified. */
@@ -52,6 +52,10 @@ const passphrase = { typed: 0 };
 
 const appliedWindows = new Set();
 const stoppedWindows = new Set();
+/* schedule window key -> earliest retry time after a failed block */
+const scheduleRetryAt = new Map();
+/* true while an elevation request is outstanding */
+let blockPending = false;
 
 let saveHandle = null;
 let editingSchedule = null;
@@ -173,6 +177,8 @@ function renderDots() {
 }
 
 async function startTimer() {
+  if (blockPending) return;
+
   if (timer.running) {
     timer.running = false;
     timer.remaining = Math.max(0, Math.round((timer.deadline - Date.now()) / 1000));
@@ -184,13 +190,10 @@ async function startTimer() {
 
   // When auto-blocking, confirm the block before starting the countdown so a
   // cancelled or failed elevation never leaves a running timer with no block.
+  // blockFor reports success explicitly; it never throws.
   if (timer.phase === "focus" && state.settings.autoBlock) {
-    try {
-      await blockFor(timer.remaining);
-    } catch (error) {
-      toast(typeof error === "string" ? error : "Could not start the block.", true);
-      return;
-    }
+    const blocked = await blockFor(timer.remaining);
+    if (!blocked) return;
   }
 
   timer.deadline = Date.now() + timer.remaining * 1000;
@@ -273,15 +276,34 @@ async function refreshStatus() {
     block.remaining = status.remaining;
     block.ready = status.elevatedReady !== false;
     block.stale = status.stale === true;
+    block.mode = status.mode === "whitelist" ? "whitelist" : "blacklist";
+    block.sites = Array.isArray(status.sites) ? status.sites : [];
+    block.endsAt = Number(status.endsAt) || 0;
+    block.error = typeof status.recoveryError === "string" ? status.recoveryError : null;
     renderStatus();
   } catch (error) {
     /* keep the previous state when the bridge hiccups */
   }
 }
 
+function activeSiteCount() {
+  return block.active ? block.sites.length : state.sites.length;
+}
+
+function activeMode() {
+  return block.active ? block.mode : state.mode;
+}
+
+function savedListDiffers() {
+  if (!block.active) return false;
+  const armed = [...block.sites].sort().join("\n");
+  const saved = [...state.sites].sort().join("\n");
+  return armed !== saved;
+}
+
 function renderStatus() {
-  const sites = state.sites.length;
-  const allow = state.mode === "whitelist";
+  const sites = activeSiteCount();
+  const allow = activeMode() === "whitelist";
   const words = allow
     ? `${sites} allowed`
     : `${sites} site${sites === 1 ? "" : "s"}`;
@@ -294,13 +316,20 @@ function renderStatus() {
     ? `${formatClock(block.remaining)} · ${words}`
     : `${words} ready`;
 
-  $("blockSummary").textContent = block.active
-    ? (allow
+  let summary;
+  if (block.active) {
+    summary = allow
       ? `Allow-only · ${words} · ${formatClock(block.remaining)} left`
-      : `Blocking ${words} · ${formatClock(block.remaining)} left`)
-    : block.stale
-      ? "Blocked sites are still in the hosts file from an earlier session — press Stop to clean them up"
-      : "Not blocking";
+      : `Blocking ${words} · ${formatClock(block.remaining)} left`;
+    if (savedListDiffers()) summary += " · your saved list changed; start a new block to apply it";
+  } else if (block.stale) {
+    summary = "Blocked sites are still in the hosts file from an earlier session — press Stop to clean them up";
+  } else {
+    summary = "Not blocking";
+  }
+  // The watcher's recovery failures are the backend's, not the UI's: surface them.
+  if (block.error) summary = `Recovery problem: ${block.error} · ${summary}`;
+  $("blockSummary").textContent = summary;
   $("stopBlockBtn").disabled = !block.active && !block.stale;
 
   $("setupBanner").hidden = block.ready;
@@ -323,21 +352,42 @@ function paintMode() {
   renderStatus();
 }
 
+/* Resolves to true only when the block is actually in the hosts file. Callers
+   must check it: a rejected password prompt or an empty site list is failure. */
 async function blockFor(seconds) {
   if (!state.sites.length) {
     toast("Add a site before blocking.", true);
-    return;
+    return false;
   }
-  const wanted = Math.max(60, Math.round(seconds));
-  if (block.active && block.remaining >= wanted - 5) return;
+  if (blockPending) {
+    toast("A block request is already running.");
+    return false;
+  }
 
+  const wanted = Math.max(60, Math.round(seconds));
+  if (block.active && block.remaining >= wanted - 5) return true;
+
+  blockPending = true;
+  setStartBusy(true);
   try {
     await invoke("apply_block", { seconds: wanted, sites: state.sites.slice(), mode: state.mode });
     toast(`Blocked for ${formatMinutes(wanted / 60)}`);
     await refreshStatus();
+    return block.active;
   } catch (error) {
     toast(typeof error === "string" ? error : "Could not start the block.", true);
+    return false;
+  } finally {
+    blockPending = false;
+    setStartBusy(false);
   }
+}
+
+function setStartBusy(busy) {
+  const button = $("startBtn");
+  if (!button) return;
+  button.disabled = busy;
+  button.classList.toggle("is-busy", busy);
 }
 
 async function stopBlock() {
@@ -562,18 +612,33 @@ function renderSchedules() {
   }
 }
 
-function scheduleTick() {
+async function scheduleTick() {
+  // Never stack a second elevation on top of one that is still waiting.
+  if (blockPending) return;
   const now = new Date();
+  const pending = [];
   for (const schedule of state.schedules) {
     const window = activeWindow(schedule, now);
     if (!window) continue;
     const key = `${schedule.id}:${window.end.getTime()}`;
     if (appliedWindows.has(key) || stoppedWindows.has(key)) continue;
-    appliedWindows.add(key);
+    // A schedule only counts as applied once the block really took effect.
+    if ((scheduleRetryAt.get(key) || 0) > Date.now()) continue;
     const seconds = Math.round((window.end.getTime() - now.getTime()) / 1000);
-    if (seconds > 30) blockFor(seconds);
+    if (seconds > 30) pending.push({ key, seconds });
   }
   renderSchedules();
+
+  for (const { key, seconds } of pending) {
+    const blocked = await blockFor(seconds);
+    if (blocked) {
+      appliedWindows.add(key);
+      scheduleRetryAt.delete(key);
+    } else {
+      // Try again in a minute instead of marking it done and forgetting it.
+      scheduleRetryAt.set(key, Date.now() + 60000);
+    }
+  }
 }
 
 /* ------------------------------------------------------------ schedule UI */
@@ -1065,11 +1130,8 @@ function wire() {
 
   $("testElevation").addEventListener("click", async () => {
     try {
-      await invoke("apply_block", {
-        seconds: 60,
-        sites: state.sites.length ? state.sites : ["example.com"],
-        mode: state.mode,
-      });
+      // Probes access only: never starts, replaces or shortens a block.
+      await invoke("test_elevation");
       toast("Permissions look good.");
       await refreshStatus();
     } catch (error) {

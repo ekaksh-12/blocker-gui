@@ -1,5 +1,6 @@
 use std::fs;
 use std::io;
+use std::path::Path;
 
 use clap::ValueEnum;
 
@@ -94,7 +95,10 @@ pub fn add_domain(domain: &str) -> io::Result<bool> {
 }
 
 pub fn remove_domain(domain: &str) -> io::Result<()> {
-    let list: Vec<String> = load_domains().into_iter().filter(|d| d != domain).collect();
+    let list: Vec<String> = load_domains()
+        .into_iter()
+        .filter(|d| d != domain)
+        .collect();
     save_domains(&list)
 }
 
@@ -105,20 +109,31 @@ pub fn list_domains() {
 }
 
 /// Write the hosts section for the given mode.
+///
+/// The clean base is captured before anything is written and kept as the
+/// session's recovery backup. A failure at any step aborts the block rather
+/// than leaving the hosts file half managed.
 pub fn apply(mode: Mode, domains: &[String]) -> io::Result<()> {
-    save_domains(domains)?;
+    if domains.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Refusing to block with an empty domain list.",
+        ));
+    }
+
     let base = current_base()?;
-        let content = match mode {
+    let content = match mode {
         Mode::Blacklist => render_blacklist_with_base(&base, domains),
         Mode::Whitelist => render_whitelist_with_base(&base, domains),
     };
 
-    let result = write_hosts(&content);
+    save_domains(domains)?;
+    write_hosts(&content, Purpose::Arm, &base)?;
     flush_dns_cache();
-    result
+    Ok(())
 }
 
-/// Blacklist mode: block each listed domain and its `www.` variant.
+/// Blacklist mode: block each listed domain and its common subdomain variants.
 pub fn render_blacklist_with_base(base: &str, domains: &[String]) -> String {
     let mut out = base.to_string();
     out.push_str(START_MARKER);
@@ -177,19 +192,31 @@ pub fn render_whitelist_with_base(base: &str, allow: &[String]) -> String {
     out
 }
 
-/// Read the hosts file and strip our managed section. Returns an error if the
-/// file cannot be read, so we never silently treat an unreadable file as empty.
+/// Read the hosts file and strip our managed section. An unreadable file is an
+/// error, never an empty file; damaged markers are an error too, so a block is
+/// never silently reported as cleaned up while it is still there.
 fn current_base() -> io::Result<String> {
     let content = fs::read_to_string(paths::hosts_path())?;
-    Ok(strip_block(&content))
+    strip_block(&content)
 }
 
 /// Remove our managed section from the hosts file.
 pub fn clean_block() -> io::Result<()> {
     let base = current_base()?;
-    let result = write_hosts(&base);
+    write_hosts(&base, Purpose::Restore, &base)?;
     flush_dns_cache();
-    result
+    Ok(())
+}
+
+/// Explicit recovery for a damaged managed section: drop everything from the
+/// first start marker to the last end marker and rewrite the rest. Never runs
+/// automatically, because it can discard lines it cannot attribute.
+pub fn repair_block() -> io::Result<()> {
+    let content = fs::read_to_string(paths::hosts_path())?;
+    let base = strip_block_lenient(&content);
+    write_hosts(&base, Purpose::Restore, &base)?;
+    flush_dns_cache();
+    Ok(())
 }
 
 /// True when the hosts file currently contains our managed section.
@@ -199,94 +226,186 @@ pub fn is_blocked() -> bool {
         .unwrap_or(false)
 }
 
-/// Replace our section (if any) by everything outside the markers.
+/// Remove our section (if any) by returning everything outside the markers.
 ///
-/// If markers are unbalanced (a START without a matching END, or vice versa),
-/// the content is returned unchanged so we never silently discard data.
-fn strip_block(content: &str) -> String {
-    // First pass: check that every START has a matching END.
-    let mut depth = 0i32;
-    let mut balanced = true;
-    for line in content.lines() {
-        match line.trim() {
-            START_MARKER => depth += 1,
-            END_MARKER => {
-                depth -= 1;
-                if depth < 0 {
-                    balanced = false;
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    if !balanced || depth != 0 {
-        // Unbalanced markers — return content unchanged to avoid data loss.
-        return content.to_string();
-    }
+/// Unbalanced, nested or repeated markers are rejected with an error instead of
+/// being treated as "nothing to do": a caller that gets `Ok` can trust that the
+/// managed section is really gone.
+pub fn strip_block(content: &str) -> io::Result<String> {
+    let mut out = String::with_capacity(content.len());
+    let mut inside = false;
 
-    // Second pass: strip the managed section.
-    let mut out = String::new();
-    let mut skip = false;
-
-    for line in content.lines() {
-        match line.trim() {
-            START_MARKER => {
-                skip = true;
-                continue;
+    for (index, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed == START_MARKER {
+            if inside {
+                return Err(malformed(index, "a second section starts before the first one ends"));
             }
-            END_MARKER => {
-                skip = false;
-                continue;
-            }
-            _ => {}
+            inside = true;
+            continue;
         }
-        if !skip {
+        if trimmed == END_MARKER {
+            if !inside {
+                return Err(malformed(index, "an end marker has no matching start marker"));
+            }
+            inside = false;
+            continue;
+        }
+        if !inside {
             out.push_str(line);
             out.push('\n');
         }
     }
 
+    if inside {
+        let last = content.lines().count().saturating_sub(1);
+        return Err(malformed(last, "the section has no end marker"));
+    }
+
+    Ok(out)
+}
+
+/// Deliberate, lossy recovery used only by `blocker repair`.
+fn strip_block_lenient(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut inside = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed == START_MARKER {
+            inside = true;
+            continue;
+        }
+        if trimmed == END_MARKER {
+            inside = false;
+            continue;
+        }
+        if !inside {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
     out
 }
 
-/// Write the hosts file via a temporary file so a failure never leaves a
-/// half-written file behind. Preserves the original file's permissions.
-fn write_hosts(content: &str) -> io::Result<()> {
+fn malformed(line: usize, reason: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "The hosts file has a damaged Blocker section near line {}: {}. Run `sudo blocker repair` to clean it up.",
+            line + 1,
+            reason
+        ),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// Start (or extend) a block: the recovery backup is created if missing.
+    Arm,
+    /// Lift a block: the recovery backup is kept until the restore succeeded.
+    Restore,
+}
+
+/// Replace the hosts file atomically. There is no in-place fallback: if the
+/// temp file cannot be renamed into place the original file is left untouched
+/// and the caller is told the write failed.
+fn write_hosts(content: &str, purpose: Purpose, clean_base: &str) -> io::Result<()> {
     let target = paths::hosts_path();
 
-    // Create a backup of the current hosts file before overwriting.
-    let backup = paths::state_dir().join("hosts.backup");
-    let _ = fs::create_dir_all(paths::state_dir());
-    if target.exists() {
-        let _ = fs::copy(&target, &backup);
+    // An unreadable or missing hosts file is fatal: never overwrite blindly.
+    let meta = fs::metadata(&target)?;
+    fs::create_dir_all(paths::state_dir())?;
+
+    if purpose == Purpose::Arm {
+        ensure_recovery_backup(clean_base)?;
     }
 
-    // Preserve original file metadata.
-    let original_perms = fs::metadata(&target).ok().map(|m| m.permissions());
+    atomic_replace(&target, content, &meta)?;
 
-    let tmp = target.with_file_name("hosts.blocker-tmp");
-
-    fs::write(&tmp, content)?;
-
-    // Apply original permissions to the temp file before renaming.
-    if let Some(ref perms) = original_perms {
-        let _ = fs::set_permissions(&tmp, perms.clone());
+    if purpose == Purpose::Restore {
+        let _ = fs::remove_file(paths::hosts_backup_path());
     }
 
-    match fs::rename(&tmp, &target) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            // Rename failed (e.g., cross-device); fall back to in-place write.
-            let result = fs::write(&target, content);
-            let _ = fs::remove_file(&tmp);
-            if let Some(ref perms) = original_perms {
-                let _ = fs::set_permissions(&target, perms.clone());
-            }
-            result
+    Ok(())
+}
+
+/// Keep one verified copy of the pre-session hosts file. An existing clean
+/// backup is never rewritten, so lifting a block cannot destroy the original.
+fn ensure_recovery_backup(clean_base: &str) -> io::Result<()> {
+    let backup = paths::hosts_backup_path();
+
+    if let Ok(existing) = fs::read_to_string(&backup) {
+        let pristine = !existing.trim().is_empty()
+            && !existing.contains(START_MARKER)
+            && !existing.contains(END_MARKER);
+        if pristine {
+            return Ok(());
         }
     }
+
+    fs::write(&backup, clean_base)?;
+    let written = fs::read_to_string(&backup)?;
+    if written != clean_base {
+        return Err(io::Error::other(
+            "Could not verify the hosts-file backup, so the hosts file was left untouched.",
+        ));
+    }
+    Ok(())
 }
+
+fn atomic_replace(target: &Path, content: &str, meta: &fs::Metadata) -> io::Result<()> {
+    use std::io::Write;
+
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = dir.join("hosts.blocker-tmp");
+
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+    }
+
+    fs::set_permissions(&tmp, meta.permissions())?;
+    restore_owner(&tmp, meta);
+
+    fs::rename(&tmp, target)?;
+
+    // Make the rename durable where the platform allows it.
+    if let Ok(handle) = fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+
+    Ok(())
+}
+
+/// Keep the original owner and group on Unix. Best effort: a failure here must
+/// not turn a completed write into a reported failure.
+#[cfg(unix)]
+fn restore_owner(path: &Path, meta: &fs::Metadata) {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let uid = meta.uid();
+    let gid = meta.gid();
+    if let Ok(current) = fs::metadata(path) {
+        if current.uid() == uid && current.gid() == gid {
+            return;
+        }
+    }
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    unsafe {
+        libc::chown(c_path.as_ptr(), uid, gid);
+    }
+}
+
+#[cfg(not(unix))]
+fn restore_owner(_path: &Path, _meta: &fs::Metadata) {}
 
 /// Best-effort DNS cache flush so hosts-file changes take effect immediately.
 pub fn flush_dns_cache() {
@@ -339,7 +458,10 @@ mod tests {
                 || host.ends_with(".youtube.com")
                 || host == "wikipedia.org"
                 || host.ends_with(".wikipedia.org");
-            assert!(!is_allowed, "allowed domain leaked into the block list: {host}");
+            assert!(
+                !is_allowed,
+                "allowed domain leaked into the block list: {host}"
+            );
         }
         // a very popular domain we did not allow must be blocked
         assert!(rendered.contains("127.0.0.1 facebook.com"));
@@ -347,25 +469,46 @@ mod tests {
     }
 
     #[test]
-    fn strip_block_returns_unchanged_on_unbalanced_start() {
+    fn strip_block_rejects_unbalanced_start() {
         let content = "127.0.0.1 localhost\n# BLOCKER START\n127.0.0.1 example.com\n";
-        assert_eq!(strip_block(content), content);
+        let error = strip_block(content).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
-    fn strip_block_returns_unchanged_on_unbalanced_end() {
+    fn strip_block_rejects_unbalanced_end() {
         let content = "127.0.0.1 localhost\n127.0.0.1 example.com\n# BLOCKER END\n";
-        assert_eq!(strip_block(content), content);
+        assert!(strip_block(content).is_err());
+    }
+
+    #[test]
+    fn strip_block_rejects_nested_sections() {
+        let content = format!(
+            "{START_MARKER}\n127.0.0.1 a.com\n{START_MARKER}\n127.0.0.1 b.com\n{END_MARKER}\n{END_MARKER}\n"
+        );
+        let error = strip_block(&content).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
     fn strip_block_strips_balanced_markers() {
         let content = "127.0.0.1 localhost\n# BLOCKER START\n127.0.0.1 example.com\n# BLOCKER END\n";
-        let result = strip_block(content);
+        let result = strip_block(content).unwrap();
         assert!(result.contains("127.0.0.1 localhost"));
         assert!(!result.contains("127.0.0.1 example.com"));
         assert!(!result.contains(START_MARKER));
         assert!(!result.contains(END_MARKER));
+    }
+
+    #[test]
+    fn lenient_repair_recovers_nested_and_unbalanced_sections() {
+        let content = format!(
+            "127.0.0.1 localhost\n{START_MARKER}\n127.0.0.1 a.com\n{START_MARKER}\n127.0.0.1 b.com\n{END_MARKER}\n"
+        );
+        let repaired = strip_block_lenient(&content);
+        assert!(repaired.contains("127.0.0.1 localhost"));
+        assert!(!repaired.contains("a.com"));
+        assert!(!repaired.contains(START_MARKER));
     }
 
     #[test]

@@ -1,7 +1,9 @@
 use clap::{Parser, Subcommand};
 
 use crate::blocker::{Unit, kill_all, set_block, set_unblock, show_status, wait_unlock};
-use crate::hosts::{Mode, add_domain, list_domains, normalize_domain, remove_domain};
+use crate::hosts::{
+    Mode, add_domain, list_domains, normalize_domain, remove_domain, repair_block,
+};
 
 #[derive(Parser)]
 #[command(
@@ -35,11 +37,16 @@ enum Commands {
     Unblock,
     /// Emergency stop: stop Blocker and lift any block, without the passphrase
     Kill,
+    /// Repair a damaged Blocker section in the hosts file
+    Repair,
     /// Show how long the current block has left
     Status,
     /// Internal: wait for the block to expire, then clean up
     #[command(hide = true)]
-    WaitUnlock,
+    WaitUnlock {
+        /// Session that armed the block; a stale watcher refuses to disarm it
+        session: Option<String>,
+    },
 }
 
 impl Cli {
@@ -70,8 +77,12 @@ impl Cli {
             Commands::Block { amount, unit, mode } => set_block(amount, unit, mode),
             Commands::Unblock => set_unblock(),
             Commands::Kill => kill_all(),
+            Commands::Repair => match repair_block() {
+                Ok(()) => println!("Removed the Blocker section from the hosts file."),
+                Err(error) => fail(error),
+            },
             Commands::Status => show_status(),
-            Commands::WaitUnlock => wait_unlock(),
+            Commands::WaitUnlock { session } => wait_unlock(session),
         }
     }
 }

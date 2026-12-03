@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Blocker
+GenericName=Focus timer
+Comment=Block distracting sites with a pomodoro timer
+Exec=blocker-desktop
+Icon=blocker
+Terminal=false
+Categories=Utility;Office;
+Keywords=focus;pomodoro;block;distraction;

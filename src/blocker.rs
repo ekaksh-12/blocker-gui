@@ -7,14 +7,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::ValueEnum;
 
 use crate::hosts::{Mode, apply, clean_block};
+use crate::lock::ExclusiveLock;
 use crate::paths;
-use crate::permissions::{lock, unlock};
 
 /// Default keystrokes needed to lift a block early, shared by the CLI and the GUI.
 pub const PASSPHRASE_LEN: u16 = 10000;
 /// Bounds for a custom passphrase length.
 pub const PASSPHRASE_LEN_MIN: u16 = 1;
 pub const PASSPHRASE_LEN_MAX: u16 = 50_000;
+
+/// How long a privileged operation waits for another process to finish.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the watcher waits before retrying a failed restore.
+const RECOVERY_RETRY: Duration = Duration::from_secs(15);
+/// Normal polling interval of the unlock watcher.
+const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum Unit {
@@ -146,27 +153,74 @@ fn needs_more_keystrokes(armed: bool, required: bool, needed: u16, typed: u64) -
 }
 
 /// Arm a block for `seconds`, writing the domain list, hosts section and the
-/// unlock timestamp. Must run with elevated rights.
-pub fn arm_block(seconds: u64, domains: &[String], mode: Mode) -> io::Result<()> {
+/// unlock timestamp. Must run with elevated rights. Returns the session ID the
+/// watcher must be started with.
+pub fn arm_block(seconds: u64, domains: &[String], mode: Mode) -> io::Result<String> {
+    if domains.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Refusing to start a block with an empty domain list.",
+        ));
+    }
+
+    // One process at a time may change the hosts file or the session state.
+    let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
+
     fs::create_dir_all(paths::state_dir())?;
+    let session_id = new_session_id();
     fs::write(paths::unlock_at_path(), (now_secs() + seconds).to_string())?;
-    // Generate a unique session ID so an older watcher can never disarm a newer block.
-    let session_id = format!("{}-{}", now_secs(), std::process::id());
     fs::write(paths::session_id_path(), &session_id)?;
     save_mode(mode)?;
-    apply(mode, domains)?;
-    lock()?;
-    crate::server::ensure_certs();
-    Ok(())
+
+    if let Err(error) = apply(mode, domains) {
+        // Nothing stays armed unless the hosts file was actually written.
+        let _ = fs::remove_file(paths::unlock_at_path());
+        let _ = fs::remove_file(paths::session_id_path());
+        return Err(error);
+    }
+
+    clear_recovery_error();
+    Ok(session_id)
 }
 
-/// Lift the block: restore hosts, unlock the file and forget the timestamp.
-pub fn disarm_block() -> io::Result<()> {
-    unlock()?;
+fn new_session_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{}-{}", nanos, std::process::id(), now_secs())
+}
+
+/// Lift the block while the caller already holds the exclusive lock.
+fn disarm_locked() -> io::Result<()> {
     clean_block()?;
     let _ = fs::remove_file(paths::unlock_at_path());
     let _ = fs::remove_file(paths::session_id_path());
+    clear_recovery_error();
     Ok(())
+}
+
+/// Lift the block: restore hosts and forget the timestamp and session.
+pub fn disarm_block() -> io::Result<()> {
+    let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
+    disarm_locked()
+}
+
+/// Last restore failure the watcher hit, if it has not recovered yet.
+pub fn recovery_error() -> Option<String> {
+    fs::read_to_string(paths::recovery_error_path())
+        .ok()
+        .map(|raw| raw.trim().to_string())
+        .filter(|message| !message.is_empty())
+}
+
+fn record_recovery_error(message: &str) {
+    let _ = fs::create_dir_all(paths::state_dir());
+    let _ = fs::write(paths::recovery_error_path(), message);
+}
+
+fn clear_recovery_error() {
+    let _ = fs::remove_file(paths::recovery_error_path());
 }
 
 /// Emergency stop for when the app misbehaves: restore the hosts file first (so
@@ -269,6 +323,11 @@ pub fn current_exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("blocker"))
 }
 
+/// Start the detached watcher, telling it exactly which session it belongs to.
+pub fn spawn_watcher(session_id: &str) -> io::Result<()> {
+    spawn_detached(&current_exe(), &["wait-unlock", session_id])
+}
+
 /// CLI entry point: block for a duration and start the detached watcher.
 pub fn set_block(amount: u64, unit: Unit, mode: Mode) {
     let seconds = match unit {
@@ -276,20 +335,24 @@ pub fn set_block(amount: u64, unit: Unit, mode: Mode) {
         Unit::Hour => amount * 3600,
     };
 
-    if let Err(error) = arm_block(seconds, &crate::hosts::load_domains(), mode) {
-        eprintln!("Could not start the block: {}", error);
-        eprintln!("Try running this command with elevated rights (sudo on Linux/macOS).");
-        std::process::exit(1);
-    }
+    let session = match arm_block(seconds, &crate::hosts::load_domains(), mode) {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!("Could not start the block: {}", error);
+            eprintln!("Try running this command with elevated rights (sudo on Linux/macOS).");
+            std::process::exit(1);
+        }
+    };
 
-    let exe = current_exe();
-    if let Err(error) = spawn_detached(&exe, &["wait-unlock"]) {
+    if let Err(error) = spawn_watcher(&session) {
         eprintln!(
             "warning: could not start the auto-unlock watcher: {}",
             error
         );
         eprintln!("Rolling back the block since the watcher could not start.");
-        let _ = disarm_block();
+        if let Err(rollback) = disarm_block() {
+            eprintln!("Could not roll back the block: {}", rollback);
+        }
         std::process::exit(1);
     }
 
@@ -304,34 +367,57 @@ pub fn set_block(amount: u64, unit: Unit, mode: Mode) {
 }
 
 /// Background watcher that lifts the block at the wall-clock unlock time.
-pub fn wait_unlock() {
-    // Capture our session ID at startup so we never disarm a newer block.
-    let my_session = std::fs::read_to_string(paths::session_id_path()).unwrap_or_default();
+///
+/// The session ID is passed in by whoever armed the block. The session check
+/// and the restore both happen under the exclusive lock, so a delayed watcher
+/// can never adopt a newer session or race a manual unblock.
+pub fn wait_unlock(expected_session: Option<String>) {
+    let my_session = expected_session
+        .or_else(|| fs::read_to_string(paths::session_id_path()).ok())
+        .map(|raw| raw.trim().to_string())
+        .unwrap_or_default();
 
     let mut servers_started = false;
 
     loop {
-        // If a newer block has been armed, our session is stale — exit without disarming.
-        if !my_session.is_empty() {
-            let current = std::fs::read_to_string(paths::session_id_path()).unwrap_or_default();
-            if current != my_session {
-                break;
+        let mut finished = false;
+        let mut retrying = false;
+
+        match ExclusiveLock::acquire(LOCK_TIMEOUT) {
+            Err(error) => {
+                record_recovery_error(&format!("Could not lock the Blocker state: {error}"));
+                retrying = true;
+            }
+            Ok(_guard) => {
+                let current = fs::read_to_string(paths::session_id_path())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+
+                if !my_session.is_empty() && current != my_session {
+                    // A newer session owns the block now; leave it alone.
+                    finished = true;
+                } else {
+                    match armed_until() {
+                        None => finished = true,
+                        Some(at) if now_secs() >= at => match disarm_locked() {
+                            Ok(()) => finished = true,
+                            Err(error) => {
+                                // Persist the failure and keep trying: giving up
+                                // would leave the hosts file blocked forever.
+                                record_recovery_error(&format!(
+                                    "The block could not be lifted: {error}"
+                                ));
+                                retrying = true;
+                            }
+                        },
+                        Some(_) => {}
+                    }
+                }
             }
         }
-        let Some(unlock_at) = armed_until() else {
-            break;
-        };
 
-        if now_secs() >= unlock_at {
-            // Retry disarm on failure instead of silently giving up.
-            for attempt in 0..5 {
-                if disarm_block().is_ok() {
-                    break;
-                }
-                if attempt < 4 {
-                    std::thread::sleep(Duration::from_secs(2));
-                }
-            }
+        if finished {
             break;
         }
 
@@ -341,12 +427,15 @@ pub fn wait_unlock() {
             servers_started = true;
         }
 
-        std::thread::sleep(Duration::from_secs(5));
+        std::thread::sleep(if retrying { RECOVERY_RETRY } else { WATCH_INTERVAL });
     }
 }
 
 /// Human readable status, printed by `blocker status`.
 pub fn show_status() {
+    if let Some(message) = recovery_error() {
+        println!("Recovery problem: {}", message);
+    }
     match remaining_seconds() {
         None => println!("No active block."),
         Some(0) => println!("Block timer has expired (unlocking shortly)."),

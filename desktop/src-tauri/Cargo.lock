@@ -333,15 +333,16 @@ dependencies = [
 
 [[package]]
 name = "blocker"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "clap",
  "crossterm",
+ "libc",
 ]
 
 [[package]]
 name = "blocker-desktop"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "blocker",
  "serde",

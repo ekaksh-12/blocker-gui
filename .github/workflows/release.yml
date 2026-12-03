@@ -31,6 +31,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify package versions match the tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          check() {
+            local file="$1" value="$2"
+            if [ "$value" != "$tag" ]; then
+              echo "::error file=$file::$file declares version '$value' but the tag is v$tag"
+              exit 1
+            fi
+          }
+          check Cargo.toml "$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
+          check desktop/src-tauri/Cargo.toml "$(grep -m1 '^version' desktop/src-tauri/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
+          check desktop/src-tauri/tauri.conf.json "$(grep -m1 '"version"' desktop/src-tauri/tauri.conf.json | sed -E 's/.*"version": *"([^"]*)".*/\1/')"
+          check PKGBUILD "$(grep -m1 '^pkgver=' PKGBUILD | cut -d= -f2)"
+
       - name: Install Linux dependencies
         if: matrix.os == 'ubuntu-22.04'
         run: |
@@ -61,14 +79,32 @@ jobs:
         working-directory: desktop/src-tauri
         run: cargo tauri build ${{ matrix.args }}
 
-      - name: Collect artifacts
+      # Only the installers we ship: the bundler's own helper AppImages are not
+      # Blocker builds and used to be published by mistake.
+      - name: Collect installers
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist
-          find desktop/src-tauri/target -path "*/bundle/*" -type f \
-            \( -name "*.AppImage" -o -name "*.deb" -o -name "*.rpm" \
-               -o -name "*-setup.exe" -o -name "*.msi" -o -name "*.dmg" \) \
-            -exec cp {} dist/ \;
+          shopt -s nullglob
+          found=0
+          for pattern in \
+            "desktop/src-tauri/target/release/bundle/appimage/Blocker_*.AppImage" \
+            "desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg" \
+            "desktop/src-tauri/target/release/bundle/dmg/*.dmg" \
+            "desktop/src-tauri/target/release/bundle/deb/*.deb" \
+            "desktop/src-tauri/target/release/bundle/rpm/*.rpm" \
+            "desktop/src-tauri/target/release/bundle/msi/*.msi" \
+            "desktop/src-tauri/target/release/bundle/nsis/*-setup.exe"; do
+            for file in $pattern; do
+              cp "$file" dist/
+              found=$((found + 1))
+            done
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "::error::No Blocker installers were produced"
+            exit 1
+          fi
           ls -lh dist
 
       - name: Upload build artifacts
@@ -89,9 +125,19 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Write checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum ./* > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
+
       - name: Attach binaries to the release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*
+          files: |
+            dist/*
           generate_release_notes: true
           fail_on_unmatched_files: false

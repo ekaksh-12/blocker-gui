@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -93,6 +94,15 @@ struct BlockStatus {
     /// Hosts still blocked although the deadline is gone — the GUI may offer to
     /// clean it up even though no countdown is running.
     stale: bool,
+    /// Wall-clock time the armed block ends, so the GUI shows the backend's
+    /// deadline instead of guessing from its own settings.
+    ends_at: u64,
+    /// Mode the running block was armed with. The backend owns this, not the UI.
+    mode: String,
+    /// Domains actually written into the running block.
+    sites: Vec<String>,
+    /// Last restore failure the watcher has not recovered from yet.
+    recovery_error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -134,6 +144,10 @@ fn block_status() -> BlockStatus {
         remaining: if active { remaining } else { 0 },
         elevated_ready: elevation_available(),
         stale: blocked && !active,
+        ends_at: if active { blocker::armed_until().unwrap_or(0) } else { 0 },
+        mode: blocker::load_mode().as_str().to_string(),
+        sites: blocker::hosts::load_domains(),
+        recovery_error: blocker::recovery_error(),
     }
 }
 
@@ -279,6 +293,14 @@ fn shell_quote(value: &str) -> String {
 
 #[cfg(target_os = "windows")]
 fn elevate(args: &[String]) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+
     if args.iter().any(|arg| arg.contains('"')) {
         return Err("Unexpected character in the elevation request.".to_string());
     }
@@ -300,22 +322,46 @@ fn elevate(args: &[String]) -> Result<(), String> {
     let verb = wide("runas");
     let file = wide(&exe.to_string_lossy());
     let params = wide(&parameters);
-    let result = unsafe {
-        windows_sys::Win32::UI::Shell::ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            params.as_ptr(),
-            std::ptr::null(),
-            1,
-        )
-    };
 
-    if result as isize > 32 {
-        Ok(())
-    } else {
-        Err("Administrator approval was cancelled.".to_string())
+    // Unlike ShellExecuteW, this hands back the process handle so the caller can
+    // wait for the helper and see whether it actually succeeded. Nothing that
+    // depends on the helper having run may happen before this returns.
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.nShow = 1;
+
+    let started = unsafe { ShellExecuteExW(&mut info) };
+    if started == 0 {
+        return Err("Administrator approval was cancelled.".to_string());
     }
+    if info.hProcess.is_null() {
+        return Err("The elevated helper did not start.".to_string());
+    }
+
+    let waited = unsafe { WaitForSingleObject(info.hProcess, INFINITE) };
+    let mut exit_code: u32 = 1;
+    let read_exit = unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) };
+    unsafe {
+        CloseHandle(info.hProcess);
+    }
+
+    if waited != 0 {
+        return Err("Could not wait for the elevated helper to finish.".to_string());
+    }
+    if read_exit == 0 {
+        return Err("Could not read the elevated helper's exit code.".to_string());
+    }
+    if exit_code != 0 {
+        return Err(format!(
+            "The elevated helper failed (exit code {}).",
+            exit_code
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -328,7 +374,15 @@ async fn apply_block(seconds: u64, sites: Vec<String>, mode: String) -> Result<(
     if seconds == 0 {
         return Err("Pick a block length first.".to_string());
     }
-    if sites.is_empty() {
+
+    // Validate once here so an empty or junk list never reaches the helper.
+    let mut domains: Vec<String> = sites
+        .iter()
+        .filter_map(|site| blocker::hosts::normalize_domain(site))
+        .collect();
+    domains.sort();
+    domains.dedup();
+    if domains.is_empty() {
         return Err(if mode == "whitelist" {
             "Add at least one site to allow before blocking.".to_string()
         } else {
@@ -341,21 +395,49 @@ async fn apply_block(seconds: u64, sites: Vec<String>, mode: String) -> Result<(
         None => return Err("Unknown block mode.".to_string()),
     };
 
+    if BLOCK_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return Err("A block request is already running.".to_string());
+    }
+    let guard = InFlight;
+
     tauri::async_runtime::spawn_blocking(move || {
-        let file = temp_domains_file(&sites)?;
+        let _guard = guard;
+        let file = temp_domains_file(&domains)?;
         let result = elevate(&[
             "apply".to_string(),
             seconds.to_string(),
             file.to_string_lossy().into_owned(),
             mode.as_str().to_string(),
         ]);
-        // Only remove the temp file AFTER the elevated helper has finished.
+        // The elevated helper has finished by the time `elevate` returns, so the
+        // list can never disappear while it is still being read.
         let _ = fs::remove_file(&file);
         result?;
         wait_until(true)
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// Ask an elevated helper to prove it can reach the hosts file without changing
+/// it. A permission test must never replace a running block.
+#[tauri::command]
+async fn test_elevation() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || elevate(&["probe".to_string()]))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Only one block request may run at a time, so a double click cannot start two
+/// elevations with different durations.
+static BLOCK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct InFlight;
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        BLOCK_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
 }
 
 #[tauri::command]
@@ -490,42 +572,77 @@ fn run_elevated_helper(args: &[String]) -> i32 {
                 .get(1)
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(0);
-            // On Windows, ShellExecuteW does not wait for the helper to finish,
-            // so the temp file may not exist yet. Retry for a few seconds.
+            if seconds == 0 {
+                eprintln!("Missing block length; the block was not started.");
+                return 1;
+            }
+
             let domains_path = args.get(2).cloned().unwrap_or_default();
-            let mut domains = String::new();
+            let mut raw = None;
             for _ in 0..20 {
                 if let Ok(content) = fs::read_to_string(&domains_path) {
-                    domains = content;
+                    raw = Some(content);
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
+            // A missing or unreadable list must abort: falling through with an
+            // empty list would block nothing in blacklist mode and the entire
+            // bundled list in whitelist mode.
+            let Some(raw) = raw else {
+                eprintln!("Could not read the domain list; the block was not started.");
+                return 1;
+            };
+
             // Validate every domain at the privileged boundary — never trust
             // the frontend. Drop anything that is not a well-formed domain.
-            let domains: Vec<String> = domains
+            let domains: Vec<String> = raw
                 .lines()
                 .map(str::trim)
                 .filter(|line| !line.is_empty())
                 .filter_map(|line| blocker::hosts::normalize_domain(line))
                 .collect();
+            if domains.is_empty() {
+                eprintln!("The domain list was empty or invalid; the block was not started.");
+                return 1;
+            }
+
             let mode = args
                 .get(3)
                 .and_then(|value| blocker::Mode::parse(value))
                 .unwrap_or(blocker::Mode::Blacklist);
 
-            match blocker::arm_block(seconds, &domains, mode) {
-                Ok(()) => {
-                    let exe = blocker::current_exe();
-                    let _ = blocker::spawn_detached(&exe, &["--elevated", "wait"]);
-                    0
-                }
+            let session = match blocker::arm_block(seconds, &domains, mode) {
+                Ok(session) => session,
                 Err(error) => {
                     eprintln!("Could not arm the block: {error}");
+                    return 1;
+                }
+            };
+
+            // Without a watcher nothing would ever lift the block, so a failed
+            // launch rolls the block back instead of reporting success.
+            match blocker::spawn_detached(
+                &blocker::current_exe(),
+                &["--elevated", "wait", session.as_str()],
+            ) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("Could not start the unlock watcher: {error}. Rolling back.");
+                    if let Err(rollback) = blocker::disarm_block() {
+                        eprintln!("Could not roll back the block: {rollback}");
+                    }
                     1
                 }
             }
         }
+        Some("probe") => match probe_permissions() {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("{error}");
+                1
+            }
+        },
         Some("clear") => {
             let keystrokes = args
                 .get(1)
@@ -573,7 +690,14 @@ fn run_elevated_helper(args: &[String]) -> i32 {
             if !armed || !blocker::hosts::is_blocked() {
                 return 0;
             }
-            match blocker::spawn_detached(&blocker::current_exe(), &["--elevated", "wait"]) {
+            let session = fs::read_to_string(blocker::paths::session_id_path())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            match blocker::spawn_detached(
+                &blocker::current_exe(),
+                &["--elevated", "wait", session.as_str()],
+            ) {
                 Ok(()) => 0,
                 Err(error) => {
                     eprintln!("Could not restore the unlock watcher: {error}");
@@ -582,11 +706,27 @@ fn run_elevated_helper(args: &[String]) -> i32 {
             }
         }
         Some("wait") => {
-            blocker::wait_unlock();
+            blocker::wait_unlock(args.get(1).cloned());
             0
         }
         _ => 2,
     }
+}
+
+/// Prove the elevated helper can read the hosts file and write beside it, with
+/// no change to the hosts file itself.
+fn probe_permissions() -> Result<(), String> {
+    let hosts = blocker::paths::hosts_path();
+    fs::read_to_string(&hosts)
+        .map_err(|error| format!("Could not read {}: {error}", hosts.display()))?;
+    let dir = hosts
+        .parent()
+        .ok_or_else(|| "The hosts file has no parent directory.".to_string())?;
+    let probe = dir.join("hosts.blocker-probe");
+    fs::write(&probe, b"probe")
+        .map_err(|error| format!("Could not write to {}: {error}", dir.display()))?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
 }
 
 fn main() {
@@ -613,6 +753,7 @@ fn main() {
             block_status,
             reconcile_block,
             apply_block,
+            test_elevation,
             clear_block,
             passphrase_len,
             passphrase_required,

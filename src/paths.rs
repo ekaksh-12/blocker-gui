@@ -1,8 +1,20 @@
 use std::path::PathBuf;
 
+/// Test and packaging hook: an explicit hosts file (and state directory) can be
+/// supplied so the privileged lifecycle can be exercised without touching the
+/// real system hosts file.
+fn override_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Location of the system hosts file for the current platform.
 #[cfg(windows)]
 pub fn hosts_path() -> PathBuf {
+    if let Some(path) = override_path("BLOCKER_HOSTS_PATH") {
+        return path;
+    }
     let windir = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
@@ -11,14 +23,20 @@ pub fn hosts_path() -> PathBuf {
 
 #[cfg(not(windows))]
 pub fn hosts_path() -> PathBuf {
+    if let Some(path) = override_path("BLOCKER_HOSTS_PATH") {
+        return path;
+    }
     PathBuf::from("/etc/hosts")
 }
 
-/// Directory holding the domain list, unlock timestamp and TLS material.
+/// Directory holding the domain list, unlock timestamp and session state.
 /// Requires elevated rights to write, which is why every mutation happens
 /// inside the elevated helper process.
 #[cfg(windows)]
 pub fn state_dir() -> PathBuf {
+    if let Some(path) = override_path("BLOCKER_STATE_DIR") {
+        return path;
+    }
     std::env::var_os("ProgramData")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
@@ -27,6 +45,9 @@ pub fn state_dir() -> PathBuf {
 
 #[cfg(not(windows))]
 pub fn state_dir() -> PathBuf {
+    if let Some(path) = override_path("BLOCKER_STATE_DIR") {
+        return path;
+    }
     PathBuf::from("/etc/blocker")
 }
 
@@ -44,6 +65,22 @@ pub fn session_id_path() -> PathBuf {
     state_dir().join("session_id")
 }
 
+/// One process-wide exclusive lock covering every privileged mutation.
+pub fn lock_path() -> PathBuf {
+    state_dir().join("session.lock")
+}
+
+/// The hosts file exactly as it was before this session started, so a failed
+/// restore can always be recovered by hand.
+pub fn hosts_backup_path() -> PathBuf {
+    state_dir().join("hosts.original")
+}
+
+/// Last error the unlock watcher hit while trying to restore the hosts file.
+pub fn recovery_error_path() -> PathBuf {
+    state_dir().join("recovery_error")
+}
+
 pub fn mode_path() -> PathBuf {
     state_dir().join("mode")
 }
@@ -56,24 +93,4 @@ pub fn passphrase_path() -> PathBuf {
 /// How many keystrokes that passphrase needs.
 pub fn passphrase_len_path() -> PathBuf {
     state_dir().join("passphrase_len")
-}
-
-pub fn ca_cert_path() -> PathBuf {
-    state_dir().join("ca.crt")
-}
-
-pub fn ca_key_path() -> PathBuf {
-    state_dir().join("ca.key")
-}
-
-pub fn server_cert_path() -> PathBuf {
-    state_dir().join("server.crt")
-}
-
-pub fn server_key_path() -> PathBuf {
-    state_dir().join("server.key")
-}
-
-pub fn san_conf_path() -> PathBuf {
-    state_dir().join("san.cnf")
 }
