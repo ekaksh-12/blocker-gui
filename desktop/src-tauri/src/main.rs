@@ -370,7 +370,7 @@ fn elevate(_args: &[String]) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn apply_block(seconds: u64, sites: Vec<String>, mode: String) -> Result<(), String> {
+async fn apply_block(seconds: u64, sites: Vec<String>, mode: String, absolute_deadline: Option<u64>) -> Result<(), String> {
     if seconds == 0 {
         return Err("Pick a block length first.".to_string());
     }
@@ -403,12 +403,16 @@ async fn apply_block(seconds: u64, sites: Vec<String>, mode: String) -> Result<(
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
         let file = temp_domains_file(&domains)?;
-        let result = elevate(&[
+        let mut args = vec![
             "apply".to_string(),
             seconds.to_string(),
             file.to_string_lossy().into_owned(),
             mode.as_str().to_string(),
-        ]);
+        ];
+        if let Some(deadline) = absolute_deadline {
+            args.push(deadline.to_string());
+        }
+        let result = elevate(&args);
         // The elevated helper has finished by the time `elevate` returns, so the
         // list can never disappear while it is still being read.
         let _ = fs::remove_file(&file);
@@ -612,7 +616,10 @@ fn run_elevated_helper(args: &[String]) -> i32 {
                 .and_then(|value| blocker::Mode::parse(value))
                 .unwrap_or(blocker::Mode::Blacklist);
 
-            let session = match blocker::arm_block(seconds, &domains, mode) {
+            // Optional absolute deadline (arg 4) - if provided, block ends at this exact wall-clock time
+            let absolute_deadline = args.get(4).and_then(|v| v.parse::<u64>().ok());
+
+            let session = match blocker::arm_block_with_deadline(seconds, absolute_deadline, &domains, mode) {
                 Ok(session) => session,
                 Err(error) => {
                     eprintln!("Could not arm the block: {error}");
@@ -622,6 +629,7 @@ fn run_elevated_helper(args: &[String]) -> i32 {
 
             // Without a watcher nothing would ever lift the block, so a failed
             // launch rolls the block back instead of reporting success.
+            // Use session-specific rollback to avoid clearing a newer session.
             match blocker::spawn_detached(
                 &blocker::current_exe(),
                 &["--elevated", "wait", session.as_str()],
@@ -629,7 +637,7 @@ fn run_elevated_helper(args: &[String]) -> i32 {
                 Ok(()) => 0,
                 Err(error) => {
                     eprintln!("Could not start the unlock watcher: {error}. Rolling back.");
-                    if let Err(rollback) = blocker::disarm_block() {
+                    if let Err(rollback) = blocker::rollback_if_session_matches(&session) {
                         eprintln!("Could not roll back the block: {rollback}");
                     }
                     1

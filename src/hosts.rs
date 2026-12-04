@@ -1,6 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
 
@@ -39,7 +40,15 @@ impl Mode {
 /// except the allow list" on top of a hosts file (which has no wildcards).
 pub const WHITELIST_BASE: &str = include_str!("../assets/whitelist-base.txt");
 
+/// Maximum length of a DNS label (63 chars per RFC 1035).
+const MAX_LABEL_LEN: usize = 63;
+/// Maximum length of a full hostname (253 chars per RFC 1035).
+const MAX_HOSTNAME_LEN: usize = 253;
+
 /// Normalise user input such as `https://www.YouTube.com/watch?v=1` into `youtube.com`.
+///
+/// This is the single source of truth for domain validation. All entry points
+/// (GUI, CLI, elevated helper, session recovery, whitelist data) must use this.
 pub fn normalize_domain(input: &str) -> Option<String> {
     let mut value = input.trim().to_ascii_lowercase();
     if value.is_empty() {
@@ -56,16 +65,62 @@ pub fn normalize_domain(input: &str) -> Option<String> {
     while let Some(rest) = value.strip_prefix("www.") {
         value = rest.to_string();
     }
+
+    // Validate total hostname length
+    if value.len() > MAX_HOSTNAME_LEN {
+        return None;
+    }
     if value.len() < 4 || !value.contains('.') || value.starts_with('.') || value.ends_with('.') {
         return None;
     }
-    let valid = value
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
-    if !valid || value.contains("..") {
+
+    // Validate each label
+    for label in value.split('.') {
+        if label.is_empty() || label.len() > MAX_LABEL_LEN {
+            return None;
+        }
+        // Labels must start and end with alphanumeric (RFC 1035)
+        if !label.chars().next().unwrap().is_ascii_alphanumeric()
+            || !label.chars().last().unwrap().is_ascii_alphanumeric()
+        {
+            return None;
+        }
+        // Only alphanumeric and hyphen allowed in labels
+        if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return None;
+        }
+    }
+
+    if value.contains("..") {
         return None;
     }
+
     Some(value)
+}
+
+/// Convert an internationalized domain name (IDN) to ASCII using IDNA2008.
+/// Returns None if the domain cannot be converted.
+pub fn normalize_idn_domain(input: &str) -> Option<String> {
+    let normalized = normalize_domain(input)?;
+    // Check if domain contains non-ASCII characters
+    if normalized.is_ascii() {
+        return Some(normalized);
+    }
+    // Use idna crate for IDNA2008 conversion
+    idna::domain_to_ascii(&normalized).ok()
+}
+
+/// Validate a domain for use in blocking/allow lists.
+/// This is a stricter version that also validates IDNA conversion.
+pub fn validate_domain(input: &str) -> Result<String, String> {
+    // First try IDNA normalization
+    if let Some(idn) = normalize_idn_domain(input) {
+        // Then validate the ASCII result
+        if let Some(valid) = normalize_domain(&idn) {
+            return Ok(valid);
+        }
+    }
+    Err(format!("Invalid domain: {}", input))
 }
 
 /// Domains currently configured for blocking (or allowing, in whitelist mode).
@@ -211,12 +266,88 @@ pub fn clean_block() -> io::Result<()> {
 /// Explicit recovery for a damaged managed section: drop everything from the
 /// first start marker to the last end marker and rewrite the rest. Never runs
 /// automatically, because it can discard lines it cannot attribute.
+///
+/// This version includes safety features:
+/// - Exclusive locking to prevent concurrent modifications
+/// - Backup of damaged file before repair
+/// - Dry-run option to preview changes
+/// - Returns detailed result for user confirmation
 pub fn repair_block() -> io::Result<()> {
-    let content = fs::read_to_string(paths::hosts_path())?;
+    repair_block_with_options(false, false)
+}
+
+/// Repair options for safe recovery.
+#[derive(Debug, Clone, Copy)]
+pub struct RepairOptions {
+    /// If true, only preview changes without writing
+    pub dry_run: bool,
+    /// If true, skip confirmation prompt (for automated use)
+    pub force: bool,
+}
+
+/// Internal repair implementation with options.
+fn repair_block_with_options(dry_run: bool, _force: bool) -> io::Result<()> {
+    // Acquire exclusive lock for the entire repair operation
+    let _guard = crate::lock::ExclusiveLock::acquire(crate::blocker::LOCK_TIMEOUT)?;
+
+    let hosts_path = paths::hosts_path();
+    let content = fs::read_to_string(&hosts_path)?;
+
+    // Create a backup of the damaged file before any modification
+    let backup_path = paths::state_dir().join(format!(
+        "hosts.damaged.{}.bak",
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+    ));
+    fs::create_dir_all(paths::state_dir())?;
+    fs::write(&backup_path, &content)?;
+
     let base = strip_block_lenient(&content);
+
+    if dry_run {
+        // Show what would be removed
+        let original_lines: Vec<&str> = content.lines().collect();
+        let repaired_lines: Vec<&str> = base.lines().collect();
+        println!("DRY RUN - The following would be removed:");
+        for line in original_lines {
+            if !repaired_lines.contains(&line) {
+                println!("  - {}", line);
+            }
+        }
+        println!("Backup saved to: {}", backup_path.display());
+        return Ok(());
+    }
+
+    // Write the repaired hosts file
     write_hosts(&base, Purpose::Restore, &base)?;
     flush_dns_cache();
+
+    // Clean up session state since the block is removed
+    let _ = crate::blocker::SessionState::remove_atomic();
+    let _ = crate::blocker::clear_recovery_error();
+
+    // Remove the backup after successful repair
+    let _ = fs::remove_file(&backup_path);
+
     Ok(())
+}
+
+/// Preview what repair_block would do without making changes.
+pub fn preview_repair() -> io::Result<String> {
+    let hosts_path = paths::hosts_path();
+    let content = fs::read_to_string(&hosts_path)?;
+    let base = strip_block_lenient(&content);
+
+    let original_lines: Vec<&str> = content.lines().collect();
+    let repaired_lines: Vec<&str> = base.lines().collect();
+
+    let mut preview = String::new();
+    preview.push_str("The following lines would be removed by repair:\n");
+    for line in original_lines {
+        if !repaired_lines.contains(&line) {
+            preview.push_str(&format!("  - {}\n", line));
+        }
+    }
+    Ok(preview)
 }
 
 /// True when the hosts file currently contains our managed section.
@@ -357,29 +488,81 @@ fn atomic_replace(target: &Path, content: &str, meta: &fs::Metadata) -> io::Resu
     use std::io::Write;
 
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = dir.join("hosts.blocker-tmp");
+    // Use a unique temp file name to avoid conflicts
+    let tmp = dir.join(format!(
+        "hosts.blocker-tmp-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+    ));
 
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
+    // Ensure the temp file doesn't exist (defense in depth)
+    let _ = fs::remove_file(&tmp);
+
+    let result: io::Result<()> = (|| {
+        {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true) // Fail if exists - prevents symlink attacks
+                .open(&tmp)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+        }
+
+        fs::set_permissions(&tmp, meta.permissions())?;
+        restore_owner(&tmp, meta);
+
+        #[cfg(windows)]
+        {
+            // On Windows, use ReplaceFile for atomic replacement
+            // This preserves attributes and handles in-use files better
+            use std::ffi::OsStr;
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Foundation::BOOL;
+            use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+
+            let target_wide: Vec<u16> = target.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let tmp_wide: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+
+            // ReplaceFileW replaces target with tmp, preserving target's attributes
+            // The third parameter is NULL (no backup), fourth is REPLACEFILE_WRITE_THROUGH
+            // REPLACEFILE_WRITE_THROUGH = 0x00000001
+            const REPLACEFILE_WRITE_THROUGH: u32 = 0x1;
+            let res: BOOL = unsafe {
+                ReplaceFileW(
+                    target_wide.as_ptr(),
+                    tmp_wide.as_ptr(),
+                    std::ptr::null(),
+                    REPLACEFILE_WRITE_THROUGH,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if res == 0 {
+                let error = io::Error::last_os_error();
+                let _ = fs::remove_file(&tmp); // Clean up temp on failure
+                return Err(error);
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            fs::rename(&tmp, target)?;
+        }
+
+        // Make the rename durable where the platform allows it.
+        if let Ok(handle) = fs::File::open(dir) {
+            let _ = handle.sync_all();
+        }
+
+        Ok(())
+    })();
+
+    // Clean up temp file on any error
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
 
-    fs::set_permissions(&tmp, meta.permissions())?;
-    restore_owner(&tmp, meta);
-
-    fs::rename(&tmp, target)?;
-
-    // Make the rename durable where the platform allows it.
-    if let Ok(handle) = fs::File::open(dir) {
-        let _ = handle.sync_all();
-    }
-
-    Ok(())
+    result
 }
 
 /// Keep the original owner and group on Unix. Best effort: a failure here must

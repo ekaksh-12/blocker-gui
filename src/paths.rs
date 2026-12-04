@@ -3,10 +3,22 @@ use std::path::PathBuf;
 /// Test and packaging hook: an explicit hosts file (and state directory) can be
 /// supplied so the privileged lifecycle can be exercised without touching the
 /// real system hosts file.
+///
+/// This is ONLY available in debug builds and when the "test-overrides" feature
+/// is explicitly enabled. Production builds ignore these environment variables
+/// entirely to prevent path traversal attacks in privileged operations.
 fn override_path(key: &str) -> Option<PathBuf> {
-    std::env::var_os(key)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+    #[cfg(all(debug_assertions, feature = "test-overrides"))]
+    {
+        std::env::var_os(key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(all(debug_assertions, feature = "test-overrides")))]
+    {
+        let _ = key; // Suppress unused warning
+        None
+    }
 }
 
 /// Location of the system hosts file for the current platform.

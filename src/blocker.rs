@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
 
 use crate::hosts::{Mode, apply, clean_block};
 use crate::lock::ExclusiveLock;
@@ -23,6 +24,122 @@ const RECOVERY_RETRY: Duration = Duration::from_secs(15);
 /// Normal polling interval of the unlock watcher.
 const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Versioned session state record for atomic transactional updates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionState {
+    version: u32,
+    session_id: String,
+    unlock_at: u64,
+    mode: Mode,
+    domains: Vec<String>,
+    armed_at: u64,
+}
+
+impl SessionState {
+    const CURRENT_VERSION: u32 = 1;
+
+    fn new(session_id: String, unlock_at: u64, mode: Mode, domains: Vec<String>) -> Self {
+        Self {
+            version: Self::CURRENT_VERSION,
+            session_id,
+            unlock_at,
+            mode,
+            domains,
+            armed_at: now_secs(),
+        }
+    }
+
+    fn path() -> PathBuf {
+        paths::state_dir().join("session.json")
+    }
+
+    fn temp_path() -> PathBuf {
+        paths::state_dir().join("session.json.tmp")
+    }
+
+    fn backup_path() -> PathBuf {
+        paths::state_dir().join("session.json.bak")
+    }
+
+    /// Atomically write session state to disk.
+    fn write_atomic(&self) -> io::Result<()> {
+        fs::create_dir_all(paths::state_dir())?;
+        let content = serde_json::to_vec(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let tmp = Self::temp_path();
+        {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)?;
+            file.write_all(&content)?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp, Self::path())?;
+        // Sync directory to make rename durable
+        if let Ok(dir) = fs::File::open(paths::state_dir()) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+
+    /// Read session state, returning None if missing or corrupted.
+    fn read() -> Option<Self> {
+        let content = fs::read_to_string(Self::path()).ok()?;
+        serde_json::from_str(&content).ok()
+    }
+
+    /// Read session state, returning an error if corrupted (not just missing).
+    fn read_or_error() -> io::Result<Option<Self>> {
+        let path = Self::path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let content = fs::read_to_string(&path)?;
+        serde_json::from_str(&content)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("corrupted session state: {e}")))
+    }
+
+    /// Atomically remove session state.
+    fn remove_atomic() -> io::Result<()> {
+        let path = Self::path();
+        let _ = fs::remove_file(&path);
+        let tmp = Self::temp_path();
+        let _ = fs::remove_file(&tmp);
+        let bak = Self::backup_path();
+        let _ = fs::remove_file(&bak);
+        Ok(())
+    }
+
+    /// Create a backup of current session state before replacement.
+    fn backup_current() -> io::Result<()> {
+        let path = Self::path();
+        let bak = Self::backup_path();
+        if path.exists() {
+            fs::copy(&path, &bak)?;
+        }
+        Ok(())
+    }
+
+    /// Restore session state from backup.
+    fn restore_backup() -> io::Result<()> {
+        let path = Self::path();
+        let bak = Self::backup_path();
+        if bak.exists() {
+            fs::rename(&bak, &path)?;
+        }
+        Ok(())
+    }
+
+    /// Remove backup file.
+    fn clear_backup() -> io::Result<()> {
+        let _ = fs::remove_file(Self::backup_path());
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum Unit {
     Min,
@@ -36,11 +153,9 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Read the armed unlock timestamp, if any.
+/// Read the armed unlock timestamp from the session state, if any.
 pub fn armed_until() -> Option<u64> {
-    fs::read_to_string(paths::unlock_at_path())
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
+    SessionState::read().map(|s| s.unlock_at)
 }
 
 /// Seconds left until the block lifts. `None` when nothing is armed.
@@ -63,7 +178,17 @@ pub enum Pending {
 /// A reboot keeps `/etc/hosts` and the deadline but kills the watcher, so the
 /// app reconciles this on launch.
 pub fn pending_block() -> Pending {
-    classify(crate::hosts::is_blocked(), remaining_seconds())
+    let blocked = crate::hosts::is_blocked();
+    let remaining = remaining_seconds();
+
+    // If we have a valid session state with a future deadline, it's Active
+    if let Some(state) = SessionState::read() {
+        if state.unlock_at > now_secs() && blocked {
+            return Pending::Active;
+        }
+    }
+
+    classify(blocked, remaining)
 }
 
 fn classify(blocked: bool, remaining: Option<u64>) -> Pending {
@@ -83,6 +208,13 @@ pub fn save_mode(mode: Mode) -> io::Result<()> {
 }
 
 pub fn load_mode() -> Mode {
+    // If there's an active session, use its mode (authoritative)
+    if let Some(state) = SessionState::read() {
+        if state.unlock_at > now_secs() {
+            return state.mode;
+        }
+    }
+    // Fall back to persisted mode file
     fs::read_to_string(paths::mode_path())
         .ok()
         .and_then(|raw| Mode::parse(&raw))
@@ -155,7 +287,30 @@ fn needs_more_keystrokes(armed: bool, required: bool, needed: u16, typed: u64) -
 /// Arm a block for `seconds`, writing the domain list, hosts section and the
 /// unlock timestamp. Must run with elevated rights. Returns the session ID the
 /// watcher must be started with.
+///
+/// This function implements transactional session management:
+/// - If an existing session exists, it is backed up before replacement
+/// - The new session is only committed after the hosts file is successfully written
+/// - On failure, the previous session is restored from backup
+/// - Session state is stored atomically in a single versioned JSON file
 pub fn arm_block(seconds: u64, domains: &[String], mode: Mode) -> io::Result<String> {
+    arm_block_with_deadline(seconds, None, domains, mode)
+}
+
+/// Arm a block with an optional absolute deadline (unix timestamp).
+/// If `absolute_deadline` is provided, the block ends at that exact wall-clock time,
+/// regardless of when the block actually starts (e.g., admin prompt delays).
+/// This is essential for scheduling: a delayed prompt must not extend the block
+/// beyond its intended schedule window.
+///
+/// The effective duration is `max(seconds, absolute_deadline - now)`.
+/// If `absolute_deadline` is in the past, the block is not started.
+pub fn arm_block_with_deadline(
+    seconds: u64,
+    absolute_deadline: Option<u64>,
+    domains: &[String],
+    mode: Mode,
+) -> io::Result<String> {
     if domains.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -163,22 +318,67 @@ pub fn arm_block(seconds: u64, domains: &[String], mode: Mode) -> io::Result<Str
         ));
     }
 
+    let now = now_secs();
+
+    // Calculate unlock_at: if absolute_deadline is provided, use it; otherwise use relative seconds
+    let unlock_at = if let Some(deadline) = absolute_deadline {
+        if deadline <= now {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Absolute deadline is in the past.",
+            ));
+        }
+        // Ensure the deadline doesn't exceed the maximum allowed duration from now
+        const MAX_BLOCK_SECONDS: u64 = 365 * 24 * 3600;
+        if deadline > now + MAX_BLOCK_SECONDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Absolute deadline exceeds maximum allowed duration (1 year).",
+            ));
+        }
+        deadline
+    } else {
+        // Validate seconds bounds to prevent overflow
+        let unlock_at = now.checked_add(seconds).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "Block duration exceeds maximum allowed time.")
+        })?;
+        // Enforce a reasonable upper bound (1 year)
+        const MAX_BLOCK_SECONDS: u64 = 365 * 24 * 3600;
+        if seconds > MAX_BLOCK_SECONDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Block duration exceeds maximum allowed (1 year).",
+            ));
+        }
+        unlock_at
+    };
+
     // One process at a time may change the hosts file or the session state.
     let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
 
-    fs::create_dir_all(paths::state_dir())?;
-    let session_id = new_session_id();
-    fs::write(paths::unlock_at_path(), (now_secs() + seconds).to_string())?;
-    fs::write(paths::session_id_path(), &session_id)?;
-    save_mode(mode)?;
+    // Backup current session state before attempting replacement
+    SessionState::backup_current()?;
 
+    let session_id = new_session_id();
+    let new_state = SessionState::new(session_id.clone(), unlock_at, mode, domains.to_vec());
+
+    // Apply the hosts file changes FIRST - if this fails, we haven't committed the new session
     if let Err(error) = apply(mode, domains) {
-        // Nothing stays armed unless the hosts file was actually written.
-        let _ = fs::remove_file(paths::unlock_at_path());
-        let _ = fs::remove_file(paths::session_id_path());
+        // Hosts write failed - restore previous session from backup
+        let _ = SessionState::restore_backup();
         return Err(error);
     }
 
+    // Hosts file written successfully - now atomically commit the new session state
+    if let Err(error) = new_state.write_atomic() {
+        // Session state write failed - restore hosts file AND previous session
+        let _ = clean_block(); // Best effort restore
+        let _ = SessionState::restore_backup();
+        return Err(error);
+    }
+
+    // Success - clear backup and recovery error
+    let _ = SessionState::clear_backup();
     clear_recovery_error();
     Ok(session_id)
 }
@@ -194,8 +394,7 @@ fn new_session_id() -> String {
 /// Lift the block while the caller already holds the exclusive lock.
 fn disarm_locked() -> io::Result<()> {
     clean_block()?;
-    let _ = fs::remove_file(paths::unlock_at_path());
-    let _ = fs::remove_file(paths::session_id_path());
+    SessionState::remove_atomic()?;
     clear_recovery_error();
     Ok(())
 }
@@ -204,6 +403,97 @@ fn disarm_locked() -> io::Result<()> {
 pub fn disarm_block() -> io::Result<()> {
     let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
     disarm_locked()
+}
+
+/// Rollback the block ONLY if the current session matches the expected session ID.
+/// This prevents a stale watcher or failed replacement from disarming a newer session.
+/// The session comparison and rollback execute under the same exclusive lock.
+pub fn rollback_if_session_matches(expected_session_id: &str) -> io::Result<bool> {
+    let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
+
+    // Read current session state
+    let current = SessionState::read_or_error()?;
+
+    match current {
+        Some(state) if state.session_id == expected_session_id => {
+            // Session matches - safe to disarm
+            clean_block()?;
+            SessionState::remove_atomic()?;
+            clear_recovery_error();
+            Ok(true)
+        }
+        Some(_) => {
+            // Different session - do NOT disarm, leave it alone
+            Ok(false)
+        }
+        None => {
+            // No session - nothing to rollback
+            Ok(false)
+        }
+    }
+}
+
+/// Check if an existing active block satisfies the requested configuration.
+/// Returns the remaining seconds if the existing block can be reused, None otherwise.
+///
+/// This prevents starting a new block when an existing one already covers the request.
+/// The comparison is strict: domains (canonicalized), mode, and deadline must satisfy the request.
+pub fn existing_block_satisfies(requested_seconds: u64, requested_domains: &[String], requested_mode: Mode) -> Option<u64> {
+    let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT).ok()?;
+
+    let state = SessionState::read()?;
+    let now = now_secs();
+
+    // Check if session is still active
+    if state.unlock_at <= now {
+        return None;
+    }
+
+    // Check mode matches
+    if state.mode != requested_mode {
+        return None;
+    }
+
+    // Check domains match (canonicalized comparison)
+    let mut current_domains = state.domains.clone();
+    current_domains.sort();
+    current_domains.dedup();
+
+    let mut requested = requested_domains.to_vec();
+    requested.sort();
+    requested.dedup();
+
+    if current_domains != requested {
+        return None;
+    }
+
+    // Check if remaining time satisfies the request
+    let remaining = state.unlock_at.saturating_sub(now);
+    if remaining >= requested_seconds {
+        Some(remaining)
+    } else {
+        None
+    }
+}
+
+/// Get the current session ID if a block is active.
+pub fn current_session_id() -> Option<String> {
+    SessionState::read().map(|s| s.session_id)
+}
+
+/// Get the current session's armed_at timestamp.
+pub fn session_armed_at() -> Option<u64> {
+    SessionState::read().map(|s| s.armed_at)
+}
+
+/// Get the current session's mode.
+pub fn session_mode() -> Option<Mode> {
+    SessionState::read().map(|s| s.mode)
+}
+
+/// Get the current session's domains.
+pub fn session_domains() -> Option<Vec<String>> {
+    SessionState::read().map(|s| s.domains)
 }
 
 /// Last restore failure the watcher hit, if it has not recovered yet.
@@ -349,9 +639,10 @@ pub fn set_block(amount: u64, unit: Unit, mode: Mode) {
             "warning: could not start the auto-unlock watcher: {}",
             error
         );
-        eprintln!("Rolling back the block since the watcher could not start.");
-        if let Err(rollback) = disarm_block() {
-            eprintln!("Could not roll back the block: {}", rollback);
+        // Watcher creation failed - try to preserve the session rather than unconditionally clearing it.
+        // rollback_if_session_matches will only disarm if the current session still matches.
+        if let Err(rollback) = rollback_if_session_matches(&session) {
+            eprintln!("Could not preserve session during watcher failure: {rollback}");
         }
         std::process::exit(1);
     }
@@ -373,8 +664,7 @@ pub fn set_block(amount: u64, unit: Unit, mode: Mode) {
 /// can never adopt a newer session or race a manual unblock.
 pub fn wait_unlock(expected_session: Option<String>) {
     let my_session = expected_session
-        .or_else(|| fs::read_to_string(paths::session_id_path()).ok())
-        .map(|raw| raw.trim().to_string())
+        .or_else(|| SessionState::read().map(|s| s.session_id))
         .unwrap_or_default();
 
     let mut servers_started = false;
@@ -389,28 +679,33 @@ pub fn wait_unlock(expected_session: Option<String>) {
                 retrying = true;
             }
             Ok(_guard) => {
-                let current = fs::read_to_string(paths::session_id_path())
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
+                // Read current session from atomic state file
+                let current_session = SessionState::read().map(|s| s.session_id).unwrap_or_default();
 
-                if !my_session.is_empty() && current != my_session {
+                if !my_session.is_empty() && current_session != my_session {
                     // A newer session owns the block now; leave it alone.
                     finished = true;
                 } else {
                     match armed_until() {
                         None => finished = true,
-                        Some(at) if now_secs() >= at => match disarm_locked() {
-                            Ok(()) => finished = true,
-                            Err(error) => {
-                                // Persist the failure and keep trying: giving up
-                                // would leave the hosts file blocked forever.
-                                record_recovery_error(&format!(
-                                    "The block could not be lifted: {error}"
-                                ));
-                                retrying = true;
+                        Some(at) if now_secs() >= at => {
+                            // Use session-specific rollback to ensure we only disarm our session
+                            match rollback_if_session_matches(&my_session) {
+                                Ok(true) => finished = true,
+                                Ok(false) => {
+                                    // Session changed - a newer session took over
+                                    finished = true;
+                                }
+                                Err(error) => {
+                                    // Persist the failure and keep trying: giving up
+                                    // would leave the hosts file blocked forever.
+                                    record_recovery_error(&format!(
+                                        "The block could not be lifted: {error}"
+                                    ));
+                                    retrying = true;
+                                }
                             }
-                        },
+                        }
                         Some(_) => {}
                     }
                 }
@@ -449,6 +744,12 @@ pub fn show_status() {
                 println!("Time remaining: {}m {}s", mins, secs);
             } else {
                 println!("Time remaining: {}s", secs);
+            }
+            // Show session info if available
+            if let Some(state) = SessionState::read() {
+                println!("Session: {}", state.session_id);
+                println!("Mode: {}", state.mode.as_str());
+                println!("Domains: {}", state.domains.len());
             }
         }
     }

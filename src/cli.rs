@@ -2,7 +2,8 @@ use clap::{Parser, Subcommand};
 
 use crate::blocker::{Unit, kill_all, set_block, set_unblock, show_status, wait_unlock};
 use crate::hosts::{
-    Mode, add_domain, list_domains, normalize_domain, remove_domain, repair_block,
+    Mode, add_domain, list_domains, normalize_domain, remove_domain, repair_block, preview_repair,
+    RepairOptions,
 };
 
 #[derive(Parser)]
@@ -38,7 +39,16 @@ enum Commands {
     /// Emergency stop: stop Blocker and lift any block, without the passphrase
     Kill,
     /// Repair a damaged Blocker section in the hosts file
-    Repair,
+    Repair {
+        /// Preview changes without modifying the hosts file
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip confirmation prompt
+        #[arg(long)]
+        force: bool,
+    },
+    /// Preview what repair would do without making changes
+    RepairPreview,
     /// Show how long the current block has left
     Status,
     /// Internal: wait for the block to expire, then clean up
@@ -77,8 +87,42 @@ impl Cli {
             Commands::Block { amount, unit, mode } => set_block(amount, unit, mode),
             Commands::Unblock => set_unblock(),
             Commands::Kill => kill_all(),
-            Commands::Repair => match repair_block() {
-                Ok(()) => println!("Removed the Blocker section from the hosts file."),
+            Commands::Repair { dry_run, force } => {
+                if dry_run {
+                    match preview_repair() {
+                        Ok(preview) => print!("{}", preview),
+                        Err(error) => fail(error),
+                    }
+                } else if force {
+                    match repair_block() {
+                        Ok(()) => println!("Removed the Blocker section from the hosts file."),
+                        Err(error) => fail(error),
+                    }
+                } else {
+                    // Show preview and ask for confirmation
+                    match preview_repair() {
+                        Ok(preview) => {
+                            print!("{}", preview);
+                            println!("\nThis will modify the hosts file. Continue? [y/N] ");
+                            use std::io::{self, Write};
+                            io::stdout().flush().ok();
+                            let mut input = String::new();
+                            io::stdin().read_line(&mut input).ok();
+                            if input.trim().eq_ignore_ascii_case("y") {
+                                match repair_block() {
+                                    Ok(()) => println!("Removed the Blocker section from the hosts file."),
+                                    Err(error) => fail(error),
+                                }
+                            } else {
+                                println!("Aborted.");
+                            }
+                        }
+                        Err(error) => fail(error),
+                    }
+                }
+            }
+            Commands::RepairPreview => match preview_repair() {
+                Ok(preview) => print!("{}", preview),
                 Err(error) => fail(error),
             },
             Commands::Status => show_status(),
