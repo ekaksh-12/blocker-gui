@@ -4,6 +4,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
 
 use crate::paths;
 
@@ -11,7 +12,7 @@ pub const START_MARKER: &str = "# BLOCKER START";
 pub const END_MARKER: &str = "# BLOCKER END";
 
 /// How the site list is interpreted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 pub enum Mode {
     /// The listed sites are blocked, everything else works.
     Blacklist,
