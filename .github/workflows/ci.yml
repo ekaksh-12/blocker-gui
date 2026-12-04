@@ -38,4 +38,4 @@ jobs:
             libayatana-appindicator3-dev patchelf pkg-config libssl-dev
       - name: Check
         working-directory: desktop/src-tauri
-        run: cargo check --features test-overrides
+        run: cargo check
