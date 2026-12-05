@@ -18,7 +18,7 @@ pub const PASSPHRASE_LEN_MIN: u16 = 1;
 pub const PASSPHRASE_LEN_MAX: u16 = 50_000;
 
 /// How long a privileged operation waits for another process to finish.
-const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the watcher waits before retrying a failed restore.
 const RECOVERY_RETRY: Duration = Duration::from_secs(15);
 /// Normal polling interval of the unlock watcher.
@@ -26,7 +26,7 @@ const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Versioned session state record for atomic transactional updates.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct SessionState {
+pub(crate) struct SessionState {
     version: u32,
     session_id: String,
     unlock_at: u64,
@@ -103,7 +103,7 @@ impl SessionState {
     }
 
     /// Atomically remove session state.
-    fn remove_atomic() -> io::Result<()> {
+    pub(crate) fn remove_atomic() -> io::Result<()> {
         let path = Self::path();
         let _ = fs::remove_file(&path);
         let tmp = Self::temp_path();
@@ -509,7 +509,7 @@ fn record_recovery_error(message: &str) {
     let _ = fs::write(paths::recovery_error_path(), message);
 }
 
-fn clear_recovery_error() {
+pub(crate) fn clear_recovery_error() {
     let _ = fs::remove_file(paths::recovery_error_path());
 }
 
