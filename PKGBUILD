@@ -1,18 +1,21 @@
 # Maintainer: ekaksh-12 <ekaksh-12@users.noreply.github.com>
 pkgname=blocker
-pkgver=0.2.3
+pkgver=0.2.4
 pkgrel=1
 pkgdesc="A pomodoro timer with website blocking via the system hosts file"
 arch=('x86_64')
-url="https://github.com/ekaksh-12/blocker"
+url="https://github.com/ekaksh-12/blocker-gui"
 license=('MIT')
 depends=('webkit2gtk-4.1' 'gtk3' 'librsvg' 'libayatana-appindicator')
-makedepends=('cargo' 'rust' 'pkgconf')
-source=("$pkgname-$pkgver.tar.gz::https://github.com/ekaksh-12/blocker/archive/refs/tags/v$pkgver.tar.gz")
+makedepends=('cargo' 'rust' 'git' 'pkgconf')
+# A VCS source pinned to the release tag: makepkg checks out exactly v$pkgver,
+# so a self-referential archive checksum (which cannot exist for a PKGBUILD
+# shipped inside the archive itself) is not used here.
+source=("git+https://github.com/ekaksh-12/blocker-gui.git#tag=v$pkgver")
 sha256sums=('SKIP')
 
 build() {
-    cd "$pkgname-$pkgver"
+    cd "$pkgname"
 
     # The CLI and the desktop shell are separate manifests; build both so
     # package() never depends on an artifact it did not ask for.
@@ -21,7 +24,7 @@ build() {
 }
 
 package() {
-    cd "$pkgname-$pkgver"
+    cd "$pkgname"
 
     install -Dm755 target/release/blocker "$pkgdir/usr/bin/blocker"
     install -Dm755 desktop/src-tauri/target/release/blocker-desktop \

@@ -8,8 +8,8 @@
 </div>
 
 <p align="center">
-  <a href="../../actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/ekaksh-12/blocker/ci.yml?branch=main&label=CI" /></a>
-  <a href="../../releases"><img alt="Release" src="https://img.shields.io/github/v/release/ekaksh-12/blocker?label=release" /></a>
+  <a href="../../actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/ekaksh-12/blocker-gui/ci.yml?branch=main&label=CI" /></a>
+  <a href="../../releases"><img alt="Release" src="https://img.shields.io/github/v/release/ekaksh-12/blocker-gui?label=release" /></a>
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg" />
   <img alt="Built with Rust" src="https://img.shields.io/badge/rust-2024%20edition-orange" />
 </p>
@@ -73,8 +73,11 @@ The workflow targets are `ubuntu-22.04`, `windows-latest` and `macos-latest`; se
 2. The privileged helper — `pkexec` on Linux, `osascript … with administrator privileges` on
    macOS, `ShellExecuteExW("runas")` on Windows — re-launches the app in a headless helper mode.
    The caller waits for it to exit and checks its exit code before reporting success.
-3. The helper writes `/etc/blocker/unlock_at` (or `C:\ProgramData\Blocker\unlock_at`), rewrites
-   the marked hosts section, and starts a detached watcher.
+3. The helper writes `/etc/blocker/session.json` (a versioned session record replaced
+   atomically), rewrites the marked hosts section, and starts a detached watcher. It then waits
+   for the watcher to confirm it reached its polling loop before committing; a failed write or a
+   watcher that never starts restores the previous hosts file, session and domain list from a
+   durable transaction journal instead of orphaning the block.
 4. The watcher lifts the block at the wall-clock unlock time even if you quit the app, and the UI
    also self-heals if it notices an expired block.
 
@@ -93,10 +96,15 @@ failure leaves the file untouched. File mode and (on Unix) owner/group are carri
 
 Before the first write of a session, a verified copy of the clean hosts file is kept at
 `/etc/blocker/hosts.original`. It is not rewritten while a block runs, so it always holds the
-file as it was before the block. It is deleted once a restore succeeds.
+file as it was before the block. It is deleted once a restore succeeds. Replacing an existing
+block is transactional: if the new hosts write or session commit fails, the previous hosts file,
+session and domain list are restored byte-for-byte.
 
-If a managed section is ever damaged (a missing or duplicated marker), cleanup fails loudly
-instead of silently reporting success, and `sudo blocker repair` removes the damaged section.
+If a managed section is ever damaged (a missing, duplicated or unbalanced marker), cleanup fails
+loudly instead of silently reporting success, and `sudo blocker repair` removes the damaged
+section. Repair writes a verified copy of the damaged file to `/etc/blocker/repair-backups/`
+before touching anything, and `sudo blocker restore [file]` puts the latest (or a named) backup
+back.
 
 ## The app
 
@@ -121,6 +129,9 @@ blocker list                     # show the list
 sudo blocker block 30 min        # block everything on the list for 30 minutes
 blocker status                   # time left on the current block
 sudo blocker unblock             # keystrokes to lift it early (10,000 by default)
+sudo blocker repair              # preview, then remove a damaged managed section
+sudo blocker repair-preview      # show exactly what repair would delete
+sudo blocker restore             # restore the latest pre-repair hosts backup
 sudo blocker kill                # emergency: stop the app and lift every block
 ```
 

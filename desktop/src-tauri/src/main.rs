@@ -103,6 +103,9 @@ struct BlockStatus {
     sites: Vec<String>,
     /// Last restore failure the watcher has not recovered from yet.
     recovery_error: Option<String>,
+    /// Session identifier and start time from the authoritative session record.
+    session_id: Option<String>,
+    armed_at: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -121,34 +124,115 @@ fn state_path(app: &AppHandle) -> Result<PathBuf, String> {
 #[tauri::command]
 fn load_state(app: AppHandle) -> Result<AppState, String> {
     let path = state_path(&app)?;
-    match fs::read_to_string(path) {
-        Ok(raw) => Ok(serde_json::from_str(&raw).unwrap_or_default()),
-        Err(_) => Ok(AppState::default()),
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(AppState::default()),
+        Err(error) => return Err(format!("Could not read saved settings: {error}")),
+    };
+    match serde_json::from_str(&raw) {
+        Ok(state) => Ok(state),
+        Err(error) => {
+            // Never silently reset the user's data over a transient/corrupt
+            // read. Preserve the file for recovery and report the problem.
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let quarantined = path.with_extension(format!("json.corrupt-{stamp}"));
+            let _ = fs::rename(&path, &quarantined);
+            Err(format!(
+                "Saved settings were unreadable ({error}). The original was kept at {}.",
+                quarantined.display()
+            ))
+        }
     }
+}
+
+/// Write settings through a unique temp file and rename, so a crash mid-write
+/// cannot leave a truncated state.json.
+fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path.parent().ok_or_else(|| "State file has no parent.".to_string())?;
+    fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!("state.json.tmp-{}-{stamp}", std::process::id()));
+    let result = (|| -> Result<(), String> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).map_err(|error| error.to_string())?;
+        use std::io::Write;
+        file.write_all(bytes).map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        drop(file);
+        fs::rename(&tmp, path).map_err(|error| error.to_string())?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[tauri::command]
 fn save_state(app: AppHandle, state: AppState) -> Result<(), String> {
     let path = state_path(&app)?;
-    let raw = serde_json::to_string_pretty(&state).map_err(|error| error.to_string())?;
-    fs::write(path, raw).map_err(|error| error.to_string())
+    let raw = serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())?;
+    atomic_write(&path, &raw)
 }
 
 #[tauri::command]
 fn block_status() -> BlockStatus {
-    let remaining = blocker::remaining_seconds().unwrap_or(0);
+    // Read one authoritative snapshot instead of mixing a persisted preference
+    // file with session state: those can disagree while a block is running.
+    let snapshot = blocker::session_snapshot();
     let blocked = blocker::hosts::is_blocked();
-    let active = remaining > 0 && blocked;
+    let active = snapshot.as_ref().is_some_and(|state| state.active) && blocked;
+    let mode = snapshot
+        .as_ref()
+        .map(|state| state.mode.as_str().to_string())
+        .unwrap_or_else(|| blocker::load_mode().as_str().to_string());
+    let sites = snapshot
+        .as_ref()
+        .map(|state| state.domains.clone())
+        .unwrap_or_else(blocker::hosts::load_domains);
+
     BlockStatus {
         active,
-        remaining: if active { remaining } else { 0 },
+        remaining: if active {
+            snapshot.as_ref().map(|state| state.remaining).unwrap_or(0)
+        } else {
+            0
+        },
         elevated_ready: elevation_available(),
         stale: blocked && !active,
-        ends_at: if active { blocker::armed_until().unwrap_or(0) } else { 0 },
-        mode: blocker::load_mode().as_str().to_string(),
-        sites: blocker::hosts::load_domains(),
+        ends_at: if active {
+            snapshot.as_ref().map(|state| state.ends_at).unwrap_or(0)
+        } else {
+            0
+        },
+        mode,
+        sites,
         recovery_error: blocker::recovery_error(),
+        session_id: snapshot.as_ref().map(|state| state.session_id.clone()),
+        armed_at: snapshot.as_ref().map(|state| state.armed_at).unwrap_or(0),
     }
+}
+
+/// Ask the core whether the running session already satisfies a request. This
+/// compares mode, canonical domains, deadline and the real hosts-file state; the
+/// frontend must not decide reuse from duration alone.
+#[tauri::command]
+fn block_satisfies(seconds: u64, sites: Vec<String>, mode: String) -> Option<u64> {
+    let mode = blocker::Mode::parse(&mode)?;
+    let domains = blocker::hosts::canonicalize_domains(&sites).ok()?;
+    blocker::existing_block_satisfies(seconds, &domains, mode)
 }
 
 /// Reconcile a block left behind by a reboot or a crash: the hosts file and the
@@ -187,7 +271,18 @@ fn temp_domains_file(sites: &[String]) -> Result<PathBuf, String> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     path.push(format!("blocker-sites-{}-{}.txt", std::process::id(), stamp));
-    fs::write(&path, sites.join("\n")).map_err(|error| error.to_string())?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(|error| error.to_string())?;
+    use std::io::Write;
+    file.write_all(sites.join("\n").as_bytes())
+        .map_err(|error| error.to_string())?;
+    file.sync_all().map_err(|error| error.to_string())?;
     Ok(path)
 }
 
@@ -375,25 +470,34 @@ async fn apply_block(seconds: u64, sites: Vec<String>, mode: String, absolute_de
         return Err("Pick a block length first.".to_string());
     }
 
-    // Validate once here so an empty or junk list never reaches the helper.
-    let mut domains: Vec<String> = sites
-        .iter()
-        .filter_map(|site| blocker::hosts::normalize_domain(site))
-        .collect();
-    domains.sort();
-    domains.dedup();
-    if domains.is_empty() {
-        return Err(if mode == "whitelist" {
-            "Add at least one site to allow before blocking.".to_string()
+    // Validate at the Tauri boundary using the same authoritative pipeline as
+    // the elevated helper. Invalid entries are rejected, never silently dropped:
+    // dropping an entry changes the meaning of a whitelist.
+    let domains: Vec<String> = blocker::hosts::canonicalize_domains(&sites).map_err(|error| {
+        if sites.is_empty() {
+            if mode == "whitelist" {
+                "Add at least one site to allow before blocking.".to_string()
+            } else {
+                "Add at least one site before blocking.".to_string()
+            }
         } else {
-            "Add at least one site before blocking.".to_string()
-        });
+            format!("One or more sites are invalid: {error}")
+        }
+    })?;
+    if domains.is_empty() {
+        return Err("Add at least one site before blocking.".to_string());
     }
 
     let mode = match blocker::Mode::parse(&mode) {
         Some(mode) => mode,
         None => return Err("Unknown block mode.".to_string()),
     };
+
+    if let Some(deadline) = absolute_deadline {
+        if deadline <= blocker::now_secs() {
+            return Err("The scheduled window already ended; the block was not started.".to_string());
+        }
+    }
 
     if BLOCK_IN_FLIGHT.swap(true, Ordering::SeqCst) {
         return Err("A block request is already running.".to_string());
@@ -599,17 +703,21 @@ fn run_elevated_helper(args: &[String]) -> i32 {
             };
 
             // Validate every domain at the privileged boundary — never trust
-            // the frontend. Drop anything that is not a well-formed domain.
-            let domains: Vec<String> = raw
+            // the frontend. An invalid entry aborts the whole request instead of
+            // being dropped: dropping one changes the meaning of a whitelist.
+            let raw_domains: Vec<String> = raw
                 .lines()
                 .map(str::trim)
                 .filter(|line| !line.is_empty())
-                .filter_map(|line| blocker::hosts::normalize_domain(line))
+                .map(str::to_string)
                 .collect();
-            if domains.is_empty() {
-                eprintln!("The domain list was empty or invalid; the block was not started.");
-                return 1;
-            }
+            let domains = match blocker::hosts::canonicalize_domains(&raw_domains) {
+                Ok(domains) => domains,
+                Err(error) => {
+                    eprintln!("The domain list was empty or invalid ({error}); the block was not started.");
+                    return 1;
+                }
+            };
 
             let mode = args
                 .get(3)
@@ -628,18 +736,36 @@ fn run_elevated_helper(args: &[String]) -> i32 {
             };
 
             // Without a watcher nothing would ever lift the block, so a failed
-            // launch rolls the block back instead of reporting success.
-            // Use session-specific rollback to avoid clearing a newer session.
-            match blocker::spawn_detached(
+            // launch rolls the block back instead of reporting success. Commit
+            // only after the watcher proves it reached its polling loop; a
+            // spawned-but-dead watcher must not leave the transaction open.
+            if let Err(error) = blocker::spawn_detached(
                 &blocker::current_exe(),
                 &["--elevated", "wait", session.as_str()],
             ) {
-                Ok(()) => 0,
+                eprintln!("Could not start the unlock watcher: {error}. Rolling back.");
+                if let Err(rollback) = blocker::rollback_transaction_for_session(&session) {
+                    eprintln!("Could not roll back the block: {rollback}");
+                }
+                return 1;
+            }
+            if !blocker::wait_for_watcher_ready(&session, Duration::from_secs(10)) {
+                eprintln!("The unlock watcher did not start. Rolling back.");
+                if let Err(rollback) = blocker::rollback_transaction_for_session(&session) {
+                    eprintln!("Could not roll back the block: {rollback}");
+                }
+                return 1;
+            }
+            match blocker::finalize_transaction(&session) {
+                Ok(true) => 0,
+                Ok(false) => {
+                    eprintln!("The block transaction could not be committed. Rolling back.");
+                    let _ = blocker::rollback_transaction_for_session(&session);
+                    1
+                }
                 Err(error) => {
-                    eprintln!("Could not start the unlock watcher: {error}. Rolling back.");
-                    if let Err(rollback) = blocker::rollback_if_session_matches(&session) {
-                        eprintln!("Could not roll back the block: {rollback}");
-                    }
+                    eprintln!("Could not commit the block: {error}. Rolling back.");
+                    let _ = blocker::rollback_transaction_for_session(&session);
                     1
                 }
             }
@@ -699,16 +825,20 @@ fn run_elevated_helper(args: &[String]) -> i32 {
                 return 0;
             }
             let session = blocker::current_session_id().unwrap_or_default();
-            match blocker::spawn_detached(
+            if let Err(error) = blocker::spawn_detached(
                 &blocker::current_exe(),
                 &["--elevated", "wait", session.as_str()],
             ) {
-                Ok(()) => 0,
-                Err(error) => {
-                    eprintln!("Could not restore the unlock watcher: {error}");
-                    1
-                }
+                eprintln!("Could not restore the unlock watcher: {error}");
+                return 1;
             }
+            if !session.is_empty()
+                && !blocker::wait_for_watcher_ready(&session, Duration::from_secs(10))
+            {
+                eprintln!("The unlock watcher did not start; the block may not lift on schedule.");
+                return 1;
+            }
+            0
         }
         Some("wait") => {
             blocker::wait_unlock(args.get(1).cloned());
@@ -756,6 +886,7 @@ fn main() {
             load_state,
             save_state,
             block_status,
+            block_satisfies,
             reconcile_block,
             apply_block,
             test_elevation,

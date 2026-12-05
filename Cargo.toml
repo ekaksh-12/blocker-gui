@@ -1,10 +1,10 @@
 [package]
 name = "blocker"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 description = "Block distracting sites by editing the system hosts file"
 license = "MIT"
-repository = "https://github.com/ekaksh-12/blocker"
+repository = "https://github.com/ekaksh-12/blocker-gui"
 readme = "README.md"
 
 [lib]

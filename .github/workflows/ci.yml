@@ -6,6 +6,37 @@ on:
   pull_request:
 
 jobs:
+  quality:
+    name: Format, lints and versions
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --locked --all-targets --features test-overrides -- -D warnings
+      - name: Version files agree
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
+          desktop="$(grep -m1 '^version' desktop/src-tauri/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
+          tauri="$(grep -m1 '"version"' desktop/src-tauri/tauri.conf.json | sed -E 's/.*"version": *"([^"]*)".*/\1/')"
+          package="$(grep -m1 '^pkgver=' PKGBUILD | cut -d= -f2)"
+          lock_root="$(awk '/^name = "blocker"$/{getline; print $3}' Cargo.lock | tr -d '"' | head -n1)"
+          lock_desktop="$(awk '/^name = "blocker"$/{getline; print $3}' desktop/src-tauri/Cargo.lock | tr -d '"' | head -n1)"
+          for value in "$desktop" "$tauri" "$package" "$lock_root" "$lock_desktop"; do
+            if [ "$value" != "$root" ]; then
+              echo "::error::Version mismatch: root Cargo.toml is $root but found $value"
+              exit 1
+            fi
+          done
+          echo "All version files declare $root"
+
   core:
     name: Core (${{ matrix.os }})
     strategy:
@@ -18,16 +49,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Check (all targets)
-        run: cargo check --all-targets --features test-overrides
+        run: cargo check --locked --all-targets --features test-overrides
       - name: Test
-        run: cargo test --features test-overrides
+        run: cargo test --locked --features test-overrides
 
   desktop:
     name: Desktop shell (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest]
+        os: [ubuntu-22.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -43,4 +74,4 @@ jobs:
             libayatana-appindicator3-dev patchelf pkg-config libssl-dev
       - name: Check
         working-directory: desktop/src-tauri
-        run: cargo check
+        run: cargo check --locked

@@ -1,9 +1,11 @@
+use std::path::PathBuf;
+
 use clap::{Parser, Subcommand};
 
 use crate::blocker::{Unit, kill_all, set_block, set_unblock, show_status, wait_unlock};
 use crate::hosts::{
-    Mode, add_domain, list_domains, normalize_domain, remove_domain, repair_block, preview_repair,
-    RepairOptions,
+    Mode, add_domain, list_domains, normalize_domain, preview_repair_with_fingerprint,
+    remove_domain, repair_block, repair_block_if_unchanged, restore_repair_backup,
 };
 
 #[derive(Parser)]
@@ -49,6 +51,11 @@ enum Commands {
     },
     /// Preview what repair would do without making changes
     RepairPreview,
+    /// Restore a pre-repair hosts-file backup (latest by default)
+    Restore {
+        /// Explicit backup file inside the Blocker repair-backup directory
+        path: Option<PathBuf>,
+    },
     /// Show how long the current block has left
     Status,
     /// Internal: wait for the block to expire, then clean up
@@ -89,8 +96,8 @@ impl Cli {
             Commands::Kill => kill_all(),
             Commands::Repair { dry_run, force } => {
                 if dry_run {
-                    match preview_repair() {
-                        Ok(preview) => print!("{}", preview),
+                    match preview_repair_with_fingerprint() {
+                        Ok((preview, _)) => print!("{}", preview),
                         Err(error) => fail(error),
                     }
                 } else if force {
@@ -99,9 +106,11 @@ impl Cli {
                         Err(error) => fail(error),
                     }
                 } else {
-                    // Show preview and ask for confirmation
-                    match preview_repair() {
-                        Ok(preview) => {
+                    // Show preview and ask for confirmation. The fingerprint
+                    // captured here is re-checked before writing, so an external
+                    // edit between preview and confirmation aborts the repair.
+                    match preview_repair_with_fingerprint() {
+                        Ok((preview, fingerprint)) => {
                             print!("{}", preview);
                             println!("\nThis will modify the hosts file. Continue? [y/N] ");
                             use std::io::{self, Write};
@@ -109,8 +118,10 @@ impl Cli {
                             let mut input = String::new();
                             io::stdin().read_line(&mut input).ok();
                             if input.trim().eq_ignore_ascii_case("y") {
-                                match repair_block() {
-                                    Ok(()) => println!("Removed the Blocker section from the hosts file."),
+                                match repair_block_if_unchanged(fingerprint) {
+                                    Ok(()) => {
+                                        println!("Removed the Blocker section from the hosts file.")
+                                    }
                                     Err(error) => fail(error),
                                 }
                             } else {
@@ -121,8 +132,12 @@ impl Cli {
                     }
                 }
             }
-            Commands::RepairPreview => match preview_repair() {
-                Ok(preview) => print!("{}", preview),
+            Commands::RepairPreview => match preview_repair_with_fingerprint() {
+                Ok((preview, _)) => print!("{}", preview),
+                Err(error) => fail(error),
+            },
+            Commands::Restore { path } => match restore_repair_backup(path.as_deref()) {
+                Ok(restored) => println!("Restored {}", restored.display()),
                 Err(error) => fail(error),
             },
             Commands::Status => show_status(),

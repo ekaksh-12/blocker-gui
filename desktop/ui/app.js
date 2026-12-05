@@ -354,7 +354,7 @@ function paintMode() {
 
 /* Resolves to true only when the block is actually in the hosts file. Callers
    must check it: a rejected password prompt or an empty site list is failure. */
-async function blockFor(seconds) {
+async function blockFor(seconds, absoluteDeadline = null) {
   if (!state.sites.length) {
     toast("Add a site before blocking.", true);
     return false;
@@ -365,12 +365,34 @@ async function blockFor(seconds) {
   }
 
   const wanted = Math.max(60, Math.round(seconds));
-  if (block.active && block.remaining >= wanted - 5) return true;
+
+  // Ask the backend whether the running session already covers this request.
+  // Reuse is decided from the authoritative session (mode, canonical domains,
+  // real hosts-file state and remaining time), not from a guessed duration.
+  if (block.active) {
+    try {
+      const remaining = await invoke("block_satisfies", {
+        seconds: wanted,
+        sites: state.sites.slice(),
+        mode: state.mode,
+      });
+      if (typeof remaining === "number" && remaining > 0) {
+        await refreshStatus();
+        if (block.active) return true;
+      }
+    } catch (error) {
+      /* fall through and request a fresh block */
+    }
+  }
 
   blockPending = true;
   setStartBusy(true);
   try {
-    await invoke("apply_block", { seconds: wanted, sites: state.sites.slice(), mode: state.mode });
+    const request = { seconds: wanted, sites: state.sites.slice(), mode: state.mode };
+    // A scheduled window must end at its wall-clock boundary even if the
+    // elevation prompt is answered late.
+    if (absoluteDeadline) request.absoluteDeadline = Math.floor(absoluteDeadline);
+    await invoke("apply_block", request);
     toast(`Blocked for ${formatMinutes(wanted / 60)}`);
     await refreshStatus();
     return block.active;
@@ -625,12 +647,12 @@ async function scheduleTick() {
     // A schedule only counts as applied once the block really took effect.
     if ((scheduleRetryAt.get(key) || 0) > Date.now()) continue;
     const seconds = Math.round((window.end.getTime() - now.getTime()) / 1000);
-    if (seconds > 30) pending.push({ key, seconds });
+    if (seconds > 30) pending.push({ key, seconds, endsAt: window.end.getTime() });
   }
   renderSchedules();
 
-  for (const { key, seconds } of pending) {
-    const blocked = await blockFor(seconds);
+  for (const { key, seconds, endsAt } of pending) {
+    const blocked = await blockFor(seconds, endsAt);
     if (blocked) {
       appliedWindows.add(key);
       scheduleRetryAt.delete(key);

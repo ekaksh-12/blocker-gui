@@ -1,27 +1,128 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+/// Maximum number of simultaneous focus-page connections. A blocked page is a
+/// tiny static response, so a small fixed cap is plenty and keeps a malicious
+/// local process from exhausting threads.
+const MAX_CONNECTIONS: usize = 32;
+/// Maximum request bytes we are willing to read before replying.
+const REQUEST_LIMIT: u64 = 8192;
+/// How often the server retries binding port 80 while a replacement watcher
+/// takes ownership of the port from the previous session.
+const BIND_RETRY: Duration = Duration::from_secs(2);
 
 /// Certificate generation removed: Blocker no longer creates a local CA or
 /// server certificates, so nothing needs to be trusted.
 ///
 /// This server only answers plain HTTP on port 80. A hosts file changes name
 /// resolution, not protocol or port, so an `https://` request still goes to
-/// 127.0.0.1:443 and fails to connect instead of showing this page. Blocking
-/// still works; only the custom page is limited to HTTP sites.
+/// 127.0.0.1:443 and fails to connect instead of showing this page.
 pub fn ensure_certs() {}
 
-
-/// Start the HTTP (port 80) block-page server in a background thread.
+/// Start the HTTP block-page server in a background thread (uncontrolled).
 pub fn start_block_servers() {
-    std::thread::spawn(|| {
-        if let Ok(listener) = TcpListener::bind("127.0.0.1:80") {
-            for stream in listener.incoming().flatten() {
-                std::thread::spawn(move || handle_plain(stream));
+    start_block_servers_controlled(Arc::new(AtomicBool::new(false)), String::new());
+}
+
+/// Start the HTTP block-page server, bounded and observable.
+///
+/// * `stop` ends the accept loop (and is also set by the watcher on exit).
+/// * `session` lets a replacement watcher take over port 80: when the session
+///   changes, the old server stops and the new watcher retries binding instead
+///   of silently serving nothing.
+pub fn start_block_servers_controlled(stop: Arc<AtomicBool>, session: String) {
+    std::thread::spawn(move || {
+        let active = Arc::new(AtomicUsize::new(0));
+
+        while !stop.load(Ordering::SeqCst) {
+            if session_changed(&session) {
+                break;
+            }
+
+            let listener = match TcpListener::bind("127.0.0.1:80") {
+                Ok(listener) => listener,
+                Err(error) => {
+                    // Port 80 may still be owned by the previous watcher. Retry
+                    // rather than giving up for the rest of the block.
+                    crate::blocker::record_recovery_error(&format!(
+                        "The focus page could not bind 127.0.0.1:80 ({error}); retrying."
+                    ));
+                    sleep_unless_stopped(&stop, BIND_RETRY);
+                    continue;
+                }
+            };
+
+            let _ = listener.set_nonblocking(true);
+            loop {
+                if stop.load(Ordering::SeqCst) || session_changed(&session) {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                            let mut stream = stream;
+                            respond_busy(&mut stream);
+                            continue;
+                        }
+                        let counter = active.clone();
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        std::thread::spawn(move || {
+                            let _guard = ActiveGuard(counter);
+                            handle_plain(stream);
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    Err(_) => break,
+                }
             }
         }
     });
+}
+
+fn session_changed(session: &str) -> bool {
+    if session.is_empty() {
+        return false;
+    }
+    crate::blocker::current_session_id().as_deref() != Some(session)
+}
+
+fn sleep_unless_stopped(stop: &AtomicBool, duration: Duration) {
+    let deadline = std::time::Instant::now() + duration;
+    while std::time::Instant::now() < deadline {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn respond_busy(stream: &mut TcpStream) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let body = "Too many blocked-page requests. Close a tab and try again.";
+    let response = format!(
+        "HTTP/1.1 503 Service Unavailable\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(response.as_bytes());
 }
 
 fn handle_plain(mut stream: TcpStream) {
@@ -31,9 +132,12 @@ fn handle_plain(mut stream: TcpStream) {
 }
 
 fn serve_http<S: Read + Write>(stream: &mut S) {
-    let mut buf = [0u8; 2048];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    let req = String::from_utf8_lossy(&buf[..n]);
+    let mut buf = Vec::with_capacity(1024);
+    {
+        let mut limited = (&mut *stream).take(REQUEST_LIMIT);
+        let _ = limited.read_to_end(&mut buf);
+    }
+    let req = String::from_utf8_lossy(&buf);
     let host = req
         .lines()
         .find_map(|line| {
@@ -44,6 +148,7 @@ fn serve_http<S: Read + Write>(stream: &mut S) {
                 None
             }
         })
+        .filter(|host| !host.is_empty())
         .unwrap_or_else(|| "This site".to_string());
 
     let remaining = remaining_seconds();
@@ -160,4 +265,22 @@ fn build_block_page(remaining: u64, host: &str) -> String {
 </body>
 </html>"#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_escapes_host() {
+        let page = build_block_page(10, "<script>alert(1)</script>");
+        assert!(!page.contains("<script>alert(1)</script>"));
+        assert!(page.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn page_contains_countdown() {
+        let page = build_block_page(123, "example.com");
+        assert!(page.contains("let rem = 123;"));
+    }
 }
