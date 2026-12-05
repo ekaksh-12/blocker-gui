@@ -1,6 +1,6 @@
 # Maintainer: ekaksh-12 <ekaksh-12@users.noreply.github.com>
 pkgname=blocker
-pkgver=0.2.2
+pkgver=0.2.3
 pkgrel=1
 pkgdesc="A pomodoro timer with website blocking via the system hosts file"
 arch=('x86_64')

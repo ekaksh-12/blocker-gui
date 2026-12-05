@@ -698,10 +698,7 @@ fn run_elevated_helper(args: &[String]) -> i32 {
             if !armed || !blocker::hosts::is_blocked() {
                 return 0;
             }
-            let session = fs::read_to_string(blocker::paths::session_id_path())
-                .unwrap_or_default()
-                .trim()
-                .to_string();
+            let session = blocker::current_session_id().unwrap_or_default();
             match blocker::spawn_detached(
                 &blocker::current_exe(),
                 &["--elevated", "wait", session.as_str()],

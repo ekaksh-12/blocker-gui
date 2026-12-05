@@ -364,16 +364,40 @@ pub fn arm_block_with_deadline(
 
     // Apply the hosts file changes FIRST - if this fails, we haven't committed the new session
     if let Err(error) = apply(mode, domains) {
-        // Hosts write failed - restore previous session from backup
-        let _ = SessionState::restore_backup();
+        // Hosts write failed - restore previous session from backup.
+        let backup_restored = SessionState::restore_backup();
+        // If backup restore failed, record it for diagnostics.
+        // The hosts file may be in a partially modified state; the caller
+        // should investigate and run `blocker repair` if needed.
+        if backup_restored.is_err() {
+            record_recovery_error(&format!(
+                "Block hosts write failed and previous session restore failed: {}.",
+                backup_restored.unwrap_err()
+            ));
+        }
         return Err(error);
     }
 
     // Hosts file written successfully - now atomically commit the new session state
     if let Err(error) = new_state.write_atomic() {
-        // Session state write failed - restore hosts file AND previous session
-        let _ = clean_block(); // Best effort restore
-        let _ = SessionState::restore_backup();
+        // Session state write failed - best-effort restore hosts file and previous session.
+        // We attempt both restorations independently: even if one fails, we try the other.
+        let hosts_was_cleaned = clean_block();
+        let session_was_restored = SessionState::restore_backup();
+        // Record any restoration failures for diagnostics, but do not suppress the
+        // original write_atomic error.
+        if hosts_was_cleaned.is_err() {
+            record_recovery_error(&format!(
+                "Block hosts write succeeded but restore failed: {}.",
+                hosts_was_cleaned.unwrap_err()
+            ));
+        }
+        if session_was_restored.is_err() {
+            record_recovery_error(&format!(
+                "Block session state write failed and session backup restore failed: {}.",
+                session_was_restored.unwrap_err()
+            ));
+        }
         return Err(error);
     }
 
@@ -408,10 +432,8 @@ pub fn disarm_block() -> io::Result<()> {
 /// Rollback the block ONLY if the current session matches the expected session ID.
 /// This prevents a stale watcher or failed replacement from disarming a newer session.
 /// The session comparison and rollback execute under the same exclusive lock.
-pub fn rollback_if_session_matches(expected_session_id: &str) -> io::Result<bool> {
-    let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
-
-    // Read current session state
+fn rollback_if_session_matches_inner(expected_session_id: &str) -> io::Result<bool> {
+    // Read current session state (lock already held by caller)
     let current = SessionState::read_or_error()?;
 
     match current {
@@ -431,6 +453,14 @@ pub fn rollback_if_session_matches(expected_session_id: &str) -> io::Result<bool
             Ok(false)
         }
     }
+}
+
+/// Rollback the block ONLY if the current session matches the expected session ID.
+/// This prevents a stale watcher or failed replacement from disarming a newer session.
+/// The session comparison and rollback execute under the same exclusive lock.
+pub fn rollback_if_session_matches(expected_session_id: &str) -> io::Result<bool> {
+    let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
+    rollback_if_session_matches_inner(expected_session_id)
 }
 
 /// Check if an existing active block satisfies the requested configuration.
@@ -689,8 +719,11 @@ pub fn wait_unlock(expected_session: Option<String>) {
                     match armed_until() {
                         None => finished = true,
                         Some(at) if now_secs() >= at => {
-                            // Use session-specific rollback to ensure we only disarm our session
-                            match rollback_if_session_matches(&my_session) {
+                            // Use session-specific rollback to ensure we only disarm our session.
+                            // The lock is already held by this function, so use the inner
+                            // version that does not attempt to reacquire the same lock,
+                            // avoiding a self-deadlock.
+                            match rollback_if_session_matches_inner(&my_session) {
                                 Ok(true) => finished = true,
                                 Ok(false) => {
                                     // Session changed - a newer session took over
