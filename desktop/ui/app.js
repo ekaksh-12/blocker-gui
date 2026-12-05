@@ -32,6 +32,8 @@ const state = {
   schedules: [],
   history: [],
   cycle: 0,
+  /* schedule windows the user cancelled; keys are `${scheduleId}:${endMs}` */
+  dismissed: [],
 };
 
 const timer = {
@@ -42,7 +44,24 @@ const timer = {
   deadline: 0,
 };
 
-const block = { active: false, remaining: 0, ready: true, stale: false, mode: "blacklist", sites: [], endsAt: 0, error: null };
+const block = {
+  active: false,
+  remaining: 0,
+  ready: true,
+  stale: false,
+  mode: "blacklist",
+  sites: [],
+  endsAt: 0,
+  error: null,
+  /* authoritative phase reported by the backend */
+  state: "idle",
+  pending: false,
+  watcherReady: false,
+  recoveryRequired: false,
+  statusError: null,
+  sessionId: null,
+  lastError: null,
+};
 
 /* Early exit: the keystroke count comes from Rust so the CLI and the GUI always
    agree. Typing is counted, never stored or verified. */
@@ -54,6 +73,12 @@ const appliedWindows = new Set();
 const stoppedWindows = new Set();
 /* schedule window key -> earliest retry time after a failed block */
 const scheduleRetryAt = new Map();
+/* schedule window key -> failed attempts, for bounded exponential backoff */
+const scheduleFailures = new Map();
+
+function isCancellation(message) {
+  return typeof message === "string" && /cancel(l)?ed|cancel(l)?ation|approval is required/i.test(message);
+}
 /* true while an elevation request is outstanding */
 let blockPending = false;
 
@@ -269,9 +294,14 @@ function advance(autoStartNext) {
 
 /* ------------------------------------------------------------- block state */
 
+let statusRequest = 0;
+
 async function refreshStatus() {
+  const request = ++statusRequest;
   try {
     const status = await invoke("block_status");
+    // A slower, older response must never overwrite a newer one.
+    if (request !== statusRequest) return;
     block.active = status.active;
     block.remaining = status.remaining;
     block.ready = status.elevatedReady !== false;
@@ -280,6 +310,13 @@ async function refreshStatus() {
     block.sites = Array.isArray(status.sites) ? status.sites : [];
     block.endsAt = Number(status.endsAt) || 0;
     block.error = typeof status.recoveryError === "string" ? status.recoveryError : null;
+    block.state = typeof status.state === "string" ? status.state : status.active ? "active" : "idle";
+    block.pending = status.pending === true;
+    block.watcherReady = status.watcherReady === true;
+    block.recoveryRequired = status.recoveryRequired === true;
+    block.statusError = typeof status.statusError === "string" ? status.statusError : null;
+    block.sessionId = typeof status.sessionId === "string" ? status.sessionId : null;
+    block.focusPageError = typeof status.focusPageError === "string" ? status.focusPageError : null;
     renderStatus();
   } catch (error) {
     /* keep the previous state when the bridge hiccups */
@@ -317,7 +354,13 @@ function renderStatus() {
     : `${words} ready`;
 
   let summary;
-  if (block.active) {
+  if (block.state === "pending") {
+    summary = "The block is committed; waiting for its watcher to confirm before it counts as active";
+  } else if (block.recoveryRequired || block.state === "recovery_required") {
+    summary = "A previous block still needs recovery. Restart Blocker (or run `blocker repair`) so its watcher can finish";
+  } else if (block.state === "unreadable" || block.state === "corrupted") {
+    summary = `Blocker cannot read its session status (${block.statusError || "unknown error"}). Blocking may still be active — do not assume it is off`;
+  } else if (block.active) {
     summary = allow
       ? `Allow-only · ${words} · ${formatClock(block.remaining)} left`
       : `Blocking ${words} · ${formatClock(block.remaining)} left`;
@@ -329,6 +372,8 @@ function renderStatus() {
   }
   // The watcher's recovery failures are the backend's, not the UI's: surface them.
   if (block.error) summary = `Recovery problem: ${block.error} · ${summary}`;
+  // A focus-page warning is not a recovery failure; keep it distinct and last.
+  if (block.focusPageError) summary = `${summary} · focus page unavailable: ${block.focusPageError}`;
   $("blockSummary").textContent = summary;
   $("stopBlockBtn").disabled = !block.active && !block.stale;
 
@@ -364,45 +409,67 @@ async function blockFor(seconds, absoluteDeadline = null) {
     return false;
   }
 
-  const wanted = Math.max(60, Math.round(seconds));
-
-  // Ask the backend whether the running session already covers this request.
-  // Reuse is decided from the authoritative session (mode, canonical domains,
-  // real hosts-file state and remaining time), not from a guessed duration.
-  if (block.active) {
-    try {
-      const remaining = await invoke("block_satisfies", {
-        seconds: wanted,
-        sites: state.sites.slice(),
-        mode: state.mode,
-      });
-      if (typeof remaining === "number" && remaining > 0) {
-        await refreshStatus();
-        if (block.active) return true;
-      }
-    } catch (error) {
-      /* fall through and request a fresh block */
-    }
-  }
-
+  // Take the guard before the first await. The reuse check below is
+  // asynchronous, so setting this afterwards let two rapid clicks (or a click
+  // and a schedule tick) both enter the request path.
   blockPending = true;
   setStartBusy(true);
+  block.lastError = null;
+
   try {
-    const request = { seconds: wanted, sites: state.sites.slice(), mode: state.mode };
-    // A scheduled window must end at its wall-clock boundary even if the
-    // elevation prompt is answered late.
-    if (absoluteDeadline) request.absoluteDeadline = Math.floor(absoluteDeadline);
+    const wanted = Math.max(60, Math.round(seconds));
+    // One immutable configuration for the whole request: later edits to the
+    // site list or mode must not leak into a request already in flight.
+    const sites = state.sites.slice();
+    const mode = state.mode;
+    const request = buildBlockRequest(wanted, absoluteDeadline, sites, mode);
+
+    // Advisory only: the privileged backend repeats this decision under its
+    // lock and reuses or replaces the session atomically.
+    if (block.active) {
+      try {
+        const remaining = await invoke("block_satisfies", { seconds: wanted, sites, mode });
+        if (typeof remaining === "number" && remaining > 0) {
+          await refreshStatus();
+          if (block.active) return true;
+        }
+      } catch (error) {
+        /* fall through and request a fresh block */
+      }
+    }
+
     await invoke("apply_block", request);
-    toast(`Blocked for ${formatMinutes(wanted / 60)}`);
+    toast(absoluteDeadline ? "Scheduled block started." : `Blocked for ${formatMinutes(wanted / 60)}`);
     await refreshStatus();
+    if (!block.active && block.state === "pending") {
+      toast("The block was written but its watcher has not confirmed yet.", true);
+    }
     return block.active;
   } catch (error) {
-    toast(typeof error === "string" ? error : "Could not start the block.", true);
+    block.lastError = typeof error === "string" ? error : "Could not start the block.";
+    toast(block.lastError, true);
     return false;
   } finally {
     blockPending = false;
     setStartBusy(false);
   }
+}
+
+/* Build the exact payload sent to Tauri. Kept as a pure function so the unit
+   tests can exercise the real request construction, including the one and only
+   millisecond → Unix-second conversion. */
+function buildBlockRequest(seconds, absoluteDeadlineMs, sites, mode) {
+  const request = {
+    seconds: Math.max(60, Math.round(seconds)),
+    sites: sites.slice(),
+    mode,
+  };
+  if (absoluteDeadlineMs !== null && absoluteDeadlineMs !== undefined) {
+    // The scheduler works in milliseconds since the epoch; the Rust core and the
+    // elevated helper take Unix seconds.
+    request.deadlineUnixSeconds = Math.floor(absoluteDeadlineMs / 1000);
+  }
+  return request;
 }
 
 function setStartBusy(busy) {
@@ -449,11 +516,15 @@ async function reconcileBlock() {
 
 async function liftBlock(keystrokes) {
   try {
-    await invoke("clear_block", { keystrokes });
+    // The session id confines a stale elevation request to the block the user
+    // was actually looking at; a newer session can never be cleared by it.
+    await invoke("clear_block", { keystrokes, sessionId: block.sessionId || null });
     const now = new Date();
     for (const schedule of state.schedules) {
       const window = activeWindow(schedule, now);
-      if (window) stoppedWindows.add(`${schedule.id}:${window.end.getTime()}`);
+      // Stopping by hand during a scheduled window also dismisses it, so the
+      // scheduler does not immediately start it again.
+      if (window) dismissWindow(windowKey(schedule, window));
     }
     toast("Block stopped.");
     await refreshStatus();
@@ -552,26 +623,86 @@ function activeWindow(schedule, now) {
 
   const day = (now.getDay() + 6) % 7; // Monday = 0
   const nowMinutes = now.getHours() * 60 + now.getMinutes();
-  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-
-  const endFor = (offsetDays) => new Date(midnight + (offsetDays * 1440 + end) * 60000);
   const overnight = end < start;
+
+  // Calendar-aware boundaries. Adding a fixed number of milliseconds to local
+  // midnight is wrong on DST transition days (the day is 23 or 25 hours long).
+  // Building each boundary from local date fields lets Date apply the correct
+  // offset for that date; a nonexistent local time (spring forward) is
+  // normalised forward, and an ambiguous one (autumn) uses the earlier offset.
+  const at = (offsetDays, minutes) => {
+    const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offsetDays);
+    date.setMinutes(minutes);
+    return date;
+  };
 
   if (!overnight) {
     if (schedule.days.includes(day) && nowMinutes >= start && nowMinutes < end) {
-      return { start: new Date(midnight + start * 60000), end: endFor(0) };
+      return { start: at(0, start), end: at(0, end) };
     }
     return null;
   }
 
   if (schedule.days.includes(day) && nowMinutes >= start) {
-    return { start: new Date(midnight + start * 60000), end: endFor(1) };
+    return { start: at(0, start), end: at(1, end) };
   }
   const previous = (day + 6) % 7;
   if (schedule.days.includes(previous) && nowMinutes < end) {
-    return { start: new Date(midnight - (1440 - start) * 60000), end: endFor(0) };
+    return { start: at(-1, start), end: at(0, end) };
   }
   return null;
+}
+
+function windowKey(schedule, window) {
+  return `${schedule.id}:${window.end.getTime()}`;
+}
+
+function dismissWindow(key) {
+  stoppedWindows.add(key);
+  if (state.dismissed.includes(key)) return;
+  state.dismissed.push(key);
+  const cutoff = Date.now() - 24 * 3600 * 1000;
+  state.dismissed = state.dismissed.filter((entry) => {
+    const end = Number(String(entry).split(":")[1]);
+    return Number.isFinite(end) && end >= cutoff;
+  });
+  save();
+}
+
+function scheduleBadge(schedule, window) {
+  const badge = document.createElement("span");
+  if (!schedule.enabled) {
+    badge.className = "badge is-muted";
+    badge.textContent = "Off";
+    return badge;
+  }
+  if (!window) {
+    badge.className = "badge is-muted";
+    badge.textContent = "Scheduled";
+    return badge;
+  }
+  const key = windowKey(schedule, window);
+  if (state.dismissed.includes(key) || stoppedWindows.has(key)) {
+    badge.className = "badge is-muted";
+    badge.textContent = "Cancelled";
+    return badge;
+  }
+  // "Blocking" comes from the backend deadline, never from the wall clock
+  // merely falling inside the window: the elevation may still be pending or may
+  // have been refused.
+  const endsInMs = block.endsAt > 0 ? block.endsAt * 1000 : 0;
+  const matchesThisWindow = block.active && Math.abs(endsInMs - window.end.getTime()) <= 120000;
+  if (matchesThisWindow) {
+    badge.className = "badge";
+    badge.textContent = "Blocking";
+  } else if (block.state === "pending" || blockPending) {
+    badge.className = "badge is-muted";
+    badge.textContent = "Awaiting authorisation";
+  } else {
+    badge.className = "badge is-muted";
+    badge.textContent = "Scheduled";
+  }
+  return badge;
 }
 
 function scheduleDaysText(days) {
@@ -614,17 +745,7 @@ function renderSchedules() {
     remove.addEventListener("click", () => deleteSchedule(schedule.id));
 
     row.append(main);
-    if (window && !stoppedWindows.has(`${schedule.id}:${window.end.getTime()}`)) {
-      const badge = document.createElement("span");
-      badge.className = "badge";
-      badge.textContent = "Blocking now";
-      row.appendChild(badge);
-    } else {
-      const badge = document.createElement("span");
-      badge.className = "badge is-muted";
-      badge.textContent = schedule.enabled ? "Scheduled" : "Off";
-      row.appendChild(badge);
-    }
+    row.appendChild(scheduleBadge(schedule, window));
     row.append(remove);
     row.addEventListener("click", (event) => {
       if (event.target.closest("button")) return;
@@ -642,8 +763,8 @@ async function scheduleTick() {
   for (const schedule of state.schedules) {
     const window = activeWindow(schedule, now);
     if (!window) continue;
-    const key = `${schedule.id}:${window.end.getTime()}`;
-    if (appliedWindows.has(key) || stoppedWindows.has(key)) continue;
+    const key = windowKey(schedule, window);
+    if (appliedWindows.has(key) || stoppedWindows.has(key) || state.dismissed.includes(key)) continue;
     // A schedule only counts as applied once the block really took effect.
     if ((scheduleRetryAt.get(key) || 0) > Date.now()) continue;
     const seconds = Math.round((window.end.getTime() - now.getTime()) / 1000);
@@ -656,10 +777,21 @@ async function scheduleTick() {
     if (blocked) {
       appliedWindows.add(key);
       scheduleRetryAt.delete(key);
-    } else {
-      // Try again in a minute instead of marking it done and forgetting it.
-      scheduleRetryAt.set(key, Date.now() + 60000);
+      scheduleFailures.delete(key);
+      continue;
     }
+    if (isCancellation(block.lastError)) {
+      // A refused password/UAC prompt is a decision, not a transient failure.
+      // Retrying would re-prompt every minute for the rest of the window.
+      dismissWindow(key);
+      toast("Scheduled block cancelled — this window will not ask again.", true);
+      continue;
+    }
+    // Bounded exponential backoff for genuinely transient failures.
+    const failures = (scheduleFailures.get(key) || 0) + 1;
+    scheduleFailures.set(key, failures);
+    const backoff = Math.min(5 * 60 * 1000, 60 * 1000 * 2 ** (failures - 1));
+    scheduleRetryAt.set(key, Date.now() + backoff);
   }
 }
 
@@ -1208,6 +1340,7 @@ async function boot() {
       state.schedules = Array.isArray(loaded.schedules) ? loaded.schedules : [];
       state.history = Array.isArray(loaded.history) ? loaded.history : [];
       state.cycle = Number(loaded.cycle) || 0;
+      state.dismissed = Array.isArray(loaded.dismissed) ? loaded.dismissed.filter((value) => typeof value === "string") : [];
     }
   } catch (error) {
     toast("Could not read saved settings.", true);

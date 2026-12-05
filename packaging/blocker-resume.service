@@ -1,0 +1,19 @@
+[Unit]
+Description=Blocker session recovery
+Documentation=https://github.com/ekaksh-12/blocker-gui
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# The elevated helper requires passwordless sudo for the specific command.
+# Configure /etc/sudoers.d/blocker with:
+#   %sudo ALL=(ALL) NOPASSWD: /usr/bin/blocker --elevated resume
+ExecStart=/usr/bin/sudo /usr/bin/blocker --elevated resume
+# Run as the user, not root. The sudo above elevates only the blocker command.
+# No ambient capabilities needed — the helper validates the state directory.
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

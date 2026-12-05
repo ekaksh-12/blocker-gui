@@ -1,6 +1,6 @@
 # Maintainer: ekaksh-12 <ekaksh-12@users.noreply.github.com>
 pkgname=blocker
-pkgver=0.2.4
+pkgver=0.2.5
 pkgrel=1
 pkgdesc="A pomodoro timer with website blocking via the system hosts file"
 arch=('x86_64')
@@ -11,7 +11,11 @@ makedepends=('cargo' 'rust' 'git' 'pkgconf')
 # A VCS source pinned to the release tag: makepkg checks out exactly v$pkgver,
 # so a self-referential archive checksum (which cannot exist for a PKGBUILD
 # shipped inside the archive itself) is not used here.
-source=("git+https://github.com/ekaksh-12/blocker-gui.git#tag=v$pkgver")
+#
+# The explicit `blocker::` name matters: without it makepkg derives the checkout
+# directory from the repository name (`blocker-gui`), while build() and
+# package() cd into "$pkgname" (`blocker`).
+source=("blocker::git+https://github.com/ekaksh-12/blocker-gui.git#tag=v$pkgver")
 sha256sums=('SKIP')
 
 build() {
@@ -33,5 +37,8 @@ package() {
         "$pkgdir/usr/share/icons/hicolor/256x256/apps/blocker.png"
     install -Dm644 packaging/blocker.desktop \
         "$pkgdir/usr/share/applications/blocker.desktop"
+    # Systemd user service for boot-time session recovery
+    install -Dm644 packaging/blocker-resume.service \
+        "$pkgdir/usr/lib/systemd/user/blocker-resume.service"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

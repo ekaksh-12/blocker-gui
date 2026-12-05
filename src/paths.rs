@@ -2,19 +2,75 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-/// Create the state directory with permissions that let the unprivileged GUI
-/// read non-secret metadata while only the elevated helper can write it.
+/// Create and validate the state directory.
 ///
-/// Privileged files themselves are still created `0600`; the metadata the GUI
-/// needs (`session.json`, `domains.txt`, mode and passphrase settings) is
-/// created `0644`. A directory that is not traversable would make all of that
-/// unreadable, so ensure it is `0755` on Unix.
+/// The directory is root-owned and `0755`; only the elevated helper can write
+/// into it. Two classes of file live here:
+///
+/// * authoritative state (`session.json`, transaction journals, readiness and
+///   recovery backups) created `0600`, which only a privileged process may
+///   read or write;
+/// * a minimal public snapshot (`status.json`, `domains.txt`, the mode and the
+///   passphrase configuration) created `0644`, which the unprivileged desktop
+///   process needs in order to display the real session.
+///
+/// A directory that is not traversable would make all of that unreadable, and a
+/// directory owned or writable by an ordinary user would let that user replace
+/// the authoritative records, so both are rejected here.
 pub fn ensure_state_dir() -> io::Result<()> {
-    fs::create_dir_all(state_dir())?;
+    let dir = state_dir();
+
+    // Never follow a symbolic link planted at the privileged state path.
+    if let Ok(meta) = fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is a symbolic link; refusing to use it for privileged state.",
+                    dir.display()
+                ),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} exists but is not a directory.", dir.display()),
+            ));
+        }
+    }
+
+    fs::create_dir_all(&dir)?;
+
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(state_dir(), fs::Permissions::from_mode(0o755))?;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = fs::metadata(&dir)?;
+        let mode = meta.permissions().mode() & 0o7777;
+
+        // Only demand root ownership when this process actually is root; the
+        // test sandbox runs unprivileged with an explicit override path.
+        if unsafe { libc::geteuid() } == 0 && meta.uid() != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is owned by uid {} instead of root; refusing to use it.",
+                    dir.display(),
+                    meta.uid()
+                ),
+            ));
+        }
+        if mode & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is writable by group or others ({mode:o}); refusing to use it.",
+                    dir.display()
+                ),
+            ));
+        }
+        if mode != 0o755 && mode != 0o700 {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+        }
     }
     Ok(())
 }
@@ -112,6 +168,12 @@ pub fn recovery_error_path() -> PathBuf {
     state_dir().join("recovery_error")
 }
 
+/// Non-critical warning about the focus page (for example a port-80 conflict).
+/// Kept separate so it can never overwrite a hosts-restoration error.
+pub fn focus_page_error_path() -> PathBuf {
+    state_dir().join("focus_page_error")
+}
+
 pub fn mode_path() -> PathBuf {
     state_dir().join("mode")
 }
@@ -147,6 +209,17 @@ pub fn transaction_domains_path() -> PathBuf {
 /// named session. A successful process spawn alone is not enough to commit.
 pub fn watcher_ready_path() -> PathBuf {
     state_dir().join("watcher.ready")
+}
+
+/// Minimal, world-readable derivative of the authoritative session state.
+///
+/// It holds only what the GUI must display (session id, mode, domains, start and
+/// end time) and never the recovery journals or backups. It is written by the
+/// elevated helper after a durable state commit and must never be trusted for a
+/// privileged decision: every reuse, replacement or disarm is re-decided from
+/// `session.json` while the exclusive lock is held.
+pub fn status_path() -> PathBuf {
+    state_dir().join("status.json")
 }
 
 /// Session whose watcher still has to be (re)started after a crash.

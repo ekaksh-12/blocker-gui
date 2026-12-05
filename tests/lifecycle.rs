@@ -18,11 +18,13 @@ use std::time::{Duration, Instant};
 
 use blocker::lock::ExclusiveLock;
 use blocker::{
-    Mode, WatchOutcome, WatcherControl, apply, arm_block, arm_block_with_deadline, clean_block,
+    Mode, SessionPhase, StartupState, WatchOutcome, WatcherControl, apply, arm_block,
+    arm_block_reusing, arm_block_with_deadline, check_passphrase_and_disarm_for, clean_block,
     current_session_id, disarm_block, existing_block_satisfies, finalize_transaction, is_blocked,
-    latest_repair_backup, migrate_legacy_state, normalize_domain, repair_block,
-    restore_repair_backup, rollback_transaction_for_session, session_snapshot, strip_block,
-    wait_unlock_controlled,
+    latest_repair_backup, mark_watcher_ready_for_tests, migrate_legacy_state, normalize_domain,
+    reconcile_startup, recovery_error, repair_block, restore_repair_backup,
+    rollback_transaction_for_session, session_snapshot, session_view, strip_block,
+    wait_unlock_controlled, watcher_is_ready,
 };
 static GUARD: Mutex<()> = Mutex::new(());
 
@@ -223,8 +225,11 @@ fn repair_removes_a_damaged_section_and_keeps_a_durable_backup() {
     assert!(backup.exists());
 }
 
+/// A backup that still contains a Blocker section must not be written back
+/// verbatim: the session is cleared, so that would recreate a block with no
+/// deadline and no watcher.
 #[test]
-fn an_explicit_repair_backup_can_be_restored() {
+fn restoring_a_backup_with_a_managed_section_does_not_recreate_a_block() {
     let sandbox = Sandbox::new("restore-backup");
     let damaged = format!(
         "127.0.0.1 localhost\n{}\n127.0.0.1 youtube.com\n",
@@ -235,8 +240,43 @@ fn an_explicit_repair_backup_can_be_restored() {
     assert_ne!(sandbox.read(), damaged);
 
     let restored = restore_repair_backup(None).expect("restore latest backup");
-    assert!(restored.exists());
-    assert_eq!(sandbox.read(), damaged);
+    assert!(restored.exists(), "the original backup is preserved");
+
+    let content = sandbox.read();
+    assert!(content.contains("127.0.0.1 localhost"));
+    assert!(
+        !content.contains("# BLOCKER START"),
+        "no managed section is restored"
+    );
+    assert!(
+        !content.contains("youtube.com"),
+        "no blocked entry is restored without a session"
+    );
+    assert!(
+        !is_blocked(),
+        "the restore must not create an unmanaged block"
+    );
+
+    // The backup itself is untouched, so the exact historical file is still
+    // available for manual inspection.
+    let backup = fs::read_to_string(restored).expect("read backup");
+    assert!(backup.contains("# BLOCKER START"));
+}
+
+/// A marker-free backup is still restored byte-for-byte.
+#[test]
+fn a_clean_repair_backup_is_restored_exactly() {
+    let sandbox = Sandbox::new("restore-clean");
+    let dir = sandbox.state.join("repair-backups");
+    fs::create_dir_all(&dir).expect("create repair-backup dir");
+    let clean = "127.0.0.1 localhost\n10.0.0.9 printer.local\n";
+    let backup = dir.join("hosts.damaged.1.bak");
+    fs::write(&backup, clean).expect("write clean backup");
+    sandbox.write("127.0.0.1 localhost\n");
+
+    let restored = restore_repair_backup(Some(&backup)).expect("restore");
+    assert_eq!(restored, fs::canonicalize(&backup).unwrap());
+    assert_eq!(sandbox.read(), clean);
 }
 
 #[test]
@@ -352,13 +392,34 @@ fn failed_watcher_startup_restores_the_previous_session() {
 }
 
 #[test]
-fn a_transaction_can_be_finalised_after_readiness() {
+fn a_transaction_is_only_finalised_after_a_live_watcher_confirms_readiness() {
     let sandbox = Sandbox::new("finalize");
     let session = arm_block_with_deadline(3600, None, &domains(&["youtube.com"]), Mode::Blacklist)
         .expect("transaction");
+
+    // Finalising deletes the only rollback material, so it must refuse while no
+    // watcher has proved it can take over.
+    assert!(
+        !finalize_transaction(&session).expect("finalize without readiness"),
+        "finalisation without readiness must be rejected"
+    );
+    // A marker for a different session must not satisfy this one either.
+    mark_watcher_ready_for_tests("some-other-session");
+    assert!(
+        !finalize_transaction(&session).expect("finalize with a foreign marker"),
+        "a stale readiness marker must not commit a new session"
+    );
+
+    assert!(
+        !watcher_is_ready(&session),
+        "readiness must be attributed to the right session"
+    );
+    mark_watcher_ready_for_tests(&session);
+    assert!(watcher_is_ready(&session));
     assert!(finalize_transaction(&session).expect("finalize"));
-    assert_eq!(current_session_id().as_deref(), Some(session.as_str()));
+    assert_eq!(session_view().session_id, session);
     assert!(sandbox.read().contains("youtube.com"));
+    assert!(!sandbox.state.join("transaction.json").exists());
 }
 
 #[test]
@@ -406,7 +467,9 @@ fn watcher_restores_the_hosts_file_when_the_deadline_passes() {
     let session = arm_block(1, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm");
     assert!(is_blocked());
 
-    let control = WatcherControl::new(Some(Duration::from_secs(30)));
+    // The controlled watcher never binds port 80: automated runs must not touch
+    // a real privileged port.
+    let control = WatcherControl::without_focus_page(Some(Duration::from_secs(30)));
     let stop = control.stop.clone();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
@@ -443,7 +506,10 @@ fn a_stale_watcher_leaves_a_newer_session_alone() {
     let old = arm_block(1, &domains(&["youtube.com"]), Mode::Blacklist).expect("first arm");
     arm_block(3600, &domains(&["reddit.com"]), Mode::Blacklist).expect("second arm");
 
-    wait_unlock_controlled(Some(old), WatcherControl::new(Some(Duration::from_secs(5))));
+    wait_unlock_controlled(
+        Some(old),
+        WatcherControl::without_focus_page(Some(Duration::from_secs(5))),
+    );
 
     assert!(
         is_blocked(),
@@ -490,6 +556,7 @@ fn absolute_deadline_is_authoritative_even_when_seconds_differ() {
     let snapshot = session_snapshot().expect("snapshot");
     assert_eq!(snapshot.ends_at, deadline, "the wall-clock deadline wins");
     assert!(snapshot.remaining <= 1800);
+    mark_watcher_ready_for_tests(&session);
     assert!(finalize_transaction(&session).expect("finalize"));
 
     assert!(
@@ -506,5 +573,392 @@ fn absolute_deadline_is_authoritative_even_when_seconds_differ() {
         arm_block_with_deadline(60, Some(past), &domains(&["youtube.com"]), Mode::Blacklist)
             .is_err(),
         "an already-expired deadline must be rejected"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1: the privilege boundary between the privileged writer and the
+// unprivileged desktop reader.
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+fn chmod(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+/// The authoritative record is root-only; the desktop must still see the session
+/// the privileged helper published.
+#[cfg(unix)]
+#[test]
+fn unprivileged_status_reader_still_sees_the_privileged_session() {
+    let sandbox = Sandbox::new("status-boundary");
+    let session = arm_block(3600, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm");
+    let authoritative = sandbox.state.join("session.json");
+
+    chmod(&authoritative, 0o000);
+    if fs::read_to_string(&authoritative).is_ok() {
+        // Running as root (or a filesystem that ignores mode bits): the
+        // permission distinction cannot be exercised here.
+        chmod(&authoritative, 0o600);
+        return;
+    }
+
+    // This is exactly what the unprivileged GUI calls.
+    let view = session_view();
+    assert_eq!(view.phase, SessionPhase::Active);
+    assert_eq!(view.session_id, session);
+    assert_eq!(view.mode, Mode::Blacklist);
+    assert_eq!(view.domains, vec!["youtube.com".to_string()]);
+    assert!(view.remaining > 0, "the deadline stays visible");
+    assert!(
+        session_snapshot().is_some(),
+        "the session is not reported idle"
+    );
+    assert!(
+        existing_block_satisfies(60, &domains(&["youtube.com"]), Mode::Blacklist).is_some(),
+        "reuse inspection must not need privileged read access"
+    );
+
+    chmod(&authoritative, 0o600);
+}
+
+/// Status publication is not a place to leak secrets, and it must disappear
+/// when the block does.
+#[test]
+fn status_snapshot_is_published_and_removed_with_the_session() {
+    let sandbox = Sandbox::new("status-publish");
+    let session = arm_block(600, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm");
+
+    let raw = fs::read_to_string(sandbox.state.join("status.json")).expect("status published");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("status is JSON");
+    assert_eq!(parsed["session_id"], serde_json::json!(session));
+    assert!(parsed["ends_at"].as_u64().unwrap() > blocker::now_secs());
+
+    disarm_block().expect("disarm");
+    assert!(
+        !sandbox.state.join("status.json").exists(),
+        "a lifted block must not leave a status record behind"
+    );
+    assert_eq!(session_view().phase, SessionPhase::Idle);
+}
+
+/// Reuse is re-decided inside the privileged backend, under the lock.
+#[test]
+fn reuse_is_decided_atomically_by_the_privileged_backend() {
+    let _sandbox = Sandbox::new("reuse-backend");
+    let first = arm_block_reusing(1800, None, &domains(&["youtube.com"]), Mode::Blacklist)
+        .expect("first arm");
+    assert!(!first.reused);
+    mark_watcher_ready_for_tests(&first.session_id);
+    assert!(finalize_transaction(&first.session_id).expect("finalize"));
+
+    let again = arm_block_reusing(600, None, &domains(&["youtube.com"]), Mode::Blacklist)
+        .expect("covered request");
+    assert!(again.reused, "a covered request reuses the running session");
+    assert_eq!(again.session_id, first.session_id);
+
+    let stricter = arm_block_reusing(7200, None, &domains(&["youtube.com"]), Mode::Blacklist)
+        .expect("longer request");
+    assert!(
+        !stricter.reused,
+        "a longer request must replace the session"
+    );
+    assert_ne!(stricter.session_id, first.session_id);
+}
+
+/// A second watcher must not fight the first one for the same session.
+#[test]
+fn duplicate_watchers_are_rejected() {
+    let _sandbox = Sandbox::new("duplicate-watchers");
+    let session = arm_block(600, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm");
+    mark_watcher_ready_for_tests(&session);
+    assert!(watcher_is_ready(&session));
+
+    let outcome = wait_unlock_controlled(
+        Some(session),
+        WatcherControl::without_focus_page(Some(Duration::from_secs(5))),
+    );
+    assert_eq!(outcome, WatchOutcome::Stopped);
+}
+
+/// A readiness record from a process that has exited is stale, not healthy.
+#[cfg(unix)]
+#[test]
+fn a_readiness_record_from_a_dead_process_is_stale() {
+    let sandbox = Sandbox::new("stale-readiness");
+    let session = arm_block(600, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm");
+
+    let mut child = std::process::Command::new("true")
+        .spawn()
+        .expect("spawn a short-lived process");
+    let pid = child.id();
+    child.wait().expect("reap");
+
+    let record = format!(r#"{{"session_id":"{session}","pid":{pid},"started_at":0}}"#);
+    fs::write(sandbox.state.join("watcher.ready"), record).expect("write readiness");
+
+    assert!(
+        !watcher_is_ready(&session),
+        "a marker written by a dead process must not count as ready"
+    );
+}
+
+/// Missing metadata with a live block is a recovery problem, never a reason to
+/// abandon the block silently.
+#[test]
+fn missing_metadata_with_a_live_block_is_reported() {
+    let sandbox = Sandbox::new("missing-metadata");
+    let session = arm_block(3600, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm");
+    fs::remove_file(sandbox.state.join("session.json")).expect("remove metadata");
+
+    let control = WatcherControl::without_focus_page(None);
+    let stop = control.stop.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(800));
+        stop.store(true, Ordering::SeqCst);
+    });
+    let outcome = wait_unlock_controlled(Some(session), control);
+
+    assert_eq!(
+        outcome,
+        WatchOutcome::Stopped,
+        "the watcher must not finish"
+    );
+    assert!(is_blocked(), "the hosts block is not silently abandoned");
+    let message = recovery_error().expect("a recovery error is visible");
+    assert!(
+        message.contains("metadata is missing"),
+        "unexpected recovery error: {message}"
+    );
+}
+
+/// A committed-but-unconfirmed transaction keeps its journal until a watcher
+/// takes ownership.
+#[test]
+fn interrupted_commit_retains_its_journal_until_recovery_succeeds() {
+    let sandbox = Sandbox::new("journal-retention");
+    let session = arm_block_with_deadline(3600, None, &domains(&["youtube.com"]), Mode::Blacklist)
+        .expect("transaction");
+    assert!(sandbox.state.join("transaction.json").exists());
+
+    let state = reconcile_startup().expect("reconcile");
+    assert_eq!(state, StartupState::AwaitingWatcher(session.clone()));
+    assert!(
+        sandbox.state.join("transaction.json").exists(),
+        "the journal must survive until the recovery action completes"
+    );
+    assert!(session_view().recovery_required);
+
+    // A new block must not overwrite the retained journal.
+    assert!(
+        arm_block_with_deadline(60, None, &domains(&["reddit.com"]), Mode::Blacklist).is_err(),
+        "an unrecovered transaction blocks a replacement"
+    );
+
+    mark_watcher_ready_for_tests(&session);
+    assert!(finalize_transaction(&session).expect("finalize"));
+    assert!(!sandbox.state.join("transaction.json").exists());
+    assert!(!session_view().recovery_required);
+}
+
+/// A failed state deletion must be an error, not a reported success.
+#[cfg(unix)]
+#[test]
+fn failed_state_deletion_is_reported() {
+    let sandbox = Sandbox::new("delete-failure");
+    arm_block(600, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm");
+
+    chmod(&sandbox.state, 0o500);
+    // Root (or a filesystem that ignores modes) cannot exercise this.
+    if fs::write(sandbox.state.join("probe"), b"x").is_ok() {
+        let _ = fs::remove_file(sandbox.state.join("probe"));
+        chmod(&sandbox.state, 0o755);
+        return;
+    }
+
+    let result = disarm_block();
+    assert!(
+        result.is_err(),
+        "a restoration whose cleanup failed must not report success"
+    );
+    chmod(&sandbox.state, 0o755);
+    assert!(
+        sandbox.state.join("session.json").exists(),
+        "the unremovable state is still there for recovery"
+    );
+}
+
+/// A failed replacement must not overwrite an unrelated edit made while the
+/// transaction was in flight, and must keep a copy of the conflicting file.
+#[test]
+fn a_failed_replacement_preserves_unrelated_hosts_edits() {
+    let sandbox = Sandbox::new("rollback-conflict");
+    arm_block(3600, &domains(&["youtube.com"]), Mode::Blacklist).expect("first block");
+
+    // The hosts file is edited by someone else after the new section is written,
+    // and the state commit then fails.
+    unsafe {
+        std::env::set_var("BLOCKER_INJECT_EXTERNAL_HOSTS_EDIT", "1");
+        std::env::set_var("BLOCKER_FAIL_SESSION_COMMIT", "1");
+    }
+    let result = arm_block_with_deadline(3600, None, &domains(&["reddit.com"]), Mode::Blacklist);
+    unsafe {
+        std::env::remove_var("BLOCKER_INJECT_EXTERNAL_HOSTS_EDIT");
+        std::env::remove_var("BLOCKER_FAIL_SESSION_COMMIT");
+    }
+
+    assert!(
+        result.is_err(),
+        "the injected failure aborts the replacement"
+    );
+    let content = sandbox.read();
+    assert!(
+        content.contains("10.0.0.7 external.example"),
+        "the unrelated external edit must survive the rollback"
+    );
+    assert!(
+        !content.contains("reddit.com"),
+        "the failed replacement must not leave its entries behind"
+    );
+    assert!(
+        content.contains("youtube.com"),
+        "the previous session's block is restored"
+    );
+
+    let conflicts = fs::read_dir(&sandbox.state)
+        .expect("state dir")
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("transaction.conflict.")
+        })
+        .count();
+    assert_eq!(
+        conflicts, 1,
+        "the conflicting file is preserved for recovery"
+    );
+}
+
+/// Disarming is bound to the session the user was looking at, so a stale
+/// elevation cannot clear a newer block.
+#[test]
+fn passphrase_check_and_disarm_is_bound_to_its_session() {
+    let _sandbox = Sandbox::new("disarm-session");
+    let session = arm_block(3600, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm");
+    let stale = format!("{session}-older");
+
+    assert!(
+        check_passphrase_and_disarm_for(Some(&stale), 0).is_err(),
+        "a stale session id must be refused"
+    );
+    assert!(is_blocked(), "the running block is untouched");
+
+    // No passphrase is configured, so the keystroke count is not the point here:
+    // the session binding is.
+    check_passphrase_and_disarm_for(Some(&session), 0).expect("disarm the right session");
+    assert!(!is_blocked());
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2.1: watcher survival when a replacement's watcher fails.
+// ---------------------------------------------------------------------------
+
+/// A real watcher for session A continues to run and restores the hosts file
+/// even when an attempted replacement (session B) fails to start its watcher.
+/// The replacement's transaction is rolled back automatically (via the
+/// `BLOCKER_FAIL_BEFORE_WATCHER` fault injection that simulates a watcher
+/// startup failure), and A expires at its original deadline.
+#[test]
+fn watcher_a_survives_watcher_b_startup_failure() {
+    let sandbox = Sandbox::new("watcher-a-survives-b-failure");
+
+    // Session A: short deadline (2 seconds), watcher will lift it.
+    let session_a =
+        arm_block(2, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm session A");
+    assert!(is_blocked());
+    assert!(sandbox.read().contains("youtube.com"));
+
+    // Start watcher A in background. It will run until the deadline.
+    let control_a = WatcherControl::without_focus_page(Some(Duration::from_secs(10)));
+    let stop_a = control_a.stop.clone();
+    let (done_a_tx, done_a_rx) = std::sync::mpsc::channel();
+    let session_a_for_watcher = session_a.clone();
+    let handle_a = std::thread::spawn(move || {
+        let outcome = wait_unlock_controlled(Some(session_a_for_watcher), control_a);
+        let _ = done_a_tx.send(outcome);
+    });
+
+    // Wait a moment for watcher A to reach its loop and mark readiness.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(watcher_is_ready(&session_a), "watcher A must be ready");
+
+    // Now attempt session B: a replacement whose watcher startup fails.
+    // The `BLOCKER_FAIL_BEFORE_WATCHER` fault injection makes
+    // `arm_block_with_deadline` roll back the transaction automatically
+    // before a watcher could start, restoring the previous session (A).
+    unsafe {
+        std::env::set_var("BLOCKER_FAIL_BEFORE_WATCHER", "1");
+    }
+    let result = arm_block_with_deadline(3600, None, &domains(&["reddit.com"]), Mode::Blacklist);
+    unsafe {
+        std::env::remove_var("BLOCKER_FAIL_BEFORE_WATCHER");
+    }
+
+    // The replacement must fail and roll back to A.
+    assert!(
+        result.is_err(),
+        "injected watcher-startup failure must be reported"
+    );
+    assert!(
+        !sandbox.state.join("transaction.json").exists(),
+        "B's transaction must be rolled back"
+    );
+    assert!(
+        sandbox.read().contains("youtube.com"),
+        "session A's block must be restored"
+    );
+    assert!(
+        !sandbox.read().contains("reddit.com"),
+        "session B's entries must not remain"
+    );
+
+    // Wait for A's deadline to pass (with margin).
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while is_blocked() && Instant::now() < wait_deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // Watcher A must have finished and restored the hosts file.
+    let outcome_a = done_a_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|_| {
+            stop_a.store(true, Ordering::SeqCst);
+            let _ = done_a_rx.recv_timeout(Duration::from_secs(2));
+            panic!("watcher A did not terminate within its bound");
+        });
+    assert_eq!(
+        outcome_a,
+        WatchOutcome::Finished,
+        "watcher A must finish normally, not stop or timeout"
+    );
+    handle_a.join().expect("join watcher A");
+
+    // Verify hosts is restored to original (session A expired).
+    assert!(!is_blocked(), "session A's block must be lifted");
+    assert_eq!(
+        sandbox.read(),
+        ORIGINAL,
+        "hosts must be exactly the original content"
+    );
+    assert!(
+        !sandbox.state.join("watcher.ready").exists(),
+        "readiness marker must be cleared"
+    );
+    assert!(
+        !sandbox.state.join("transaction.json").exists(),
+        "no transaction must remain"
     );
 }

@@ -222,7 +222,18 @@ pub fn save_domains(domains: &[String]) -> io::Result<()> {
     write_public_file(&paths::domains_path(), domains.join("\n").as_bytes())
 }
 
+/// Add a domain to the saved list.
+///
+/// The read-modify-write runs under the process-wide privileged lock so two
+/// concurrent edits (or an active session replacement) cannot lose an update.
+/// The lock-free [`save_domains`] stays available for callers that already hold
+/// it — taking it twice would nest the exclusive lock.
 pub fn add_domain(domain: &str) -> io::Result<bool> {
+    let _guard = crate::lock::ExclusiveLock::acquire(crate::blocker::LOCK_TIMEOUT)?;
+    add_domain_locked(domain)
+}
+
+fn add_domain_locked(domain: &str) -> io::Result<bool> {
     let canonical = validate_domain(domain)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let mut list = load_domains();
@@ -236,7 +247,13 @@ pub fn add_domain(domain: &str) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Remove a domain from the saved list under the same lock.
 pub fn remove_domain(domain: &str) -> io::Result<()> {
+    let _guard = crate::lock::ExclusiveLock::acquire(crate::blocker::LOCK_TIMEOUT)?;
+    remove_domain_locked(domain)
+}
+
+fn remove_domain_locked(domain: &str) -> io::Result<()> {
     let canonical = validate_domain(domain)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let list: Vec<String> = load_domains()
@@ -276,7 +293,7 @@ pub fn apply(mode: Mode, domains: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-fn detect_eol(content: &str) -> &'static str {
+pub(crate) fn detect_eol(content: &str) -> &'static str {
     if content.contains("\r\n") {
         "\r\n"
     } else {
@@ -460,7 +477,10 @@ pub fn strip_block(content: &str) -> io::Result<String> {
 
 /// Deliberate, lossy recovery used only by `blocker repair`. It removes every
 /// marker-delimited region and preserves unrelated lines and their endings.
-fn strip_block_lenient(content: &str) -> String {
+///
+/// Also used when rolling back a transaction whose hosts file was edited by
+/// someone else: their unrelated lines must survive.
+pub(crate) fn strip_block_lenient(content: &str) -> String {
     let mut out = String::with_capacity(content.len());
     let mut inside = false;
     for line in content.split_inclusive('\n') {
@@ -478,6 +498,36 @@ fn strip_block_lenient(content: &str) -> String {
         }
     }
     out
+}
+
+/// Render the managed section exactly as [`apply`] would for the same base and
+/// mode. Used to prove whether the file still holds the transaction's own write
+/// before a full-file restore is allowed.
+pub(crate) fn render_managed(base: &str, mode: Mode, domains: &[String], eol: &str) -> String {
+    match mode {
+        Mode::Blacklist => render_blacklist_with_eol(base, domains, eol),
+        Mode::Whitelist => render_whitelist_with_eol(base, domains, eol),
+    }
+}
+
+/// Return the marker-delimited Blocker section (markers included), if the file
+/// has one. Used to carry the previous session's block over a concurrent edit.
+pub(crate) fn extract_managed_section(content: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut inside = false;
+    for line in content.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed == START_MARKER {
+            inside = true;
+        }
+        if inside {
+            out.push_str(line);
+        }
+        if inside && trimmed == END_MARKER {
+            return Some(out);
+        }
+    }
+    None
 }
 
 fn malformed(line: usize, reason: &str) -> io::Error {
@@ -767,6 +817,15 @@ pub fn flush_dns_cache() {
 /// marker parsing. The caller already holds the exclusive lock.
 pub(crate) fn restore_hosts_content(content: &str) -> io::Result<()> {
     let target = paths::hosts_path();
+    if fs::symlink_metadata(&target)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Refusing to restore over a symbolic link, which could redirect a privileged write.",
+        ));
+    }
     let meta = fs::metadata(&target)?;
     atomic_replace(&target, content, &meta)
 }
@@ -866,10 +925,10 @@ fn repair_block_with_expected(expected: Option<u64>) -> io::Result<()> {
     write_hosts_checked(&base, Purpose::Restore, &base, &content)?;
     flush_dns_cache();
 
-    // Clean up session state since the block is removed, but keep the backup so
-    // the user can still recover unrelated lines this lossy repair discarded.
-    let _ = crate::blocker::SessionState::remove_atomic();
-    crate::blocker::clear_recovery_error();
+    // Clean up session state (and any unfinished transaction journal, so an old
+    // transaction cannot reapply what was just repaired) while keeping the
+    // backup for unrelated lines this lossy repair discarded.
+    crate::blocker::discard_session_state_locked()?;
     Ok(())
 }
 
@@ -912,13 +971,42 @@ pub fn restore_repair_backup(path: Option<&Path>) -> io::Result<PathBuf> {
     }
 
     let content = fs::read_to_string(&canonical)?;
+
+    // A pre-repair backup can contain an active Blocker section. Writing it back
+    // and then deleting the session would recreate a block with no deadline and
+    // no watcher, so only the unrelated entries are restored in that case. The
+    // original backup is never modified, so the exact historical file is still
+    // available for inspection.
+    let has_managed_section = content
+        .lines()
+        .any(|line| line.trim() == START_MARKER || line.trim() == END_MARKER);
+    let (restored, stripped) = if has_managed_section {
+        let base = strip_block_lenient(&content);
+        if base.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "That backup contains only a Blocker section; restoring it would recreate a block with no end time. The file was left untouched.",
+            ));
+        }
+        (base, true)
+    } else {
+        (content, false)
+    };
+
     let target = paths::hosts_path();
     let meta = fs::metadata(&target)?;
-    atomic_replace(&target, &content, &meta)?;
+    atomic_replace(&target, &restored, &meta)?;
     sync_dir(target.parent().unwrap_or_else(|| Path::new(".")));
+    flush_dns_cache();
 
-    let _ = crate::blocker::SessionState::remove_atomic();
-    crate::blocker::clear_recovery_error();
+    crate::blocker::discard_session_state_locked()?;
+
+    if stripped {
+        crate::blocker::record_recovery_error(&format!(
+            "That repair backup contained a Blocker block. Only its unrelated entries were restored; the original backup is still at {}.",
+            canonical.display()
+        ));
+    }
     Ok(canonical)
 }
 

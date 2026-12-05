@@ -70,6 +70,8 @@ struct AppState {
     schedules: Vec<Schedule>,
     history: Vec<Session>,
     cycle: u32,
+    /// Scheduled windows the user cancelled, so they are not retried.
+    dismissed: Vec<String>,
 }
 
 impl Default for AppState {
@@ -81,6 +83,7 @@ impl Default for AppState {
             schedules: Vec::new(),
             history: Vec::new(),
             cycle: 0,
+            dismissed: Vec::new(),
         }
     }
 }
@@ -106,6 +109,27 @@ struct BlockStatus {
     /// Session identifier and start time from the authoritative session record.
     session_id: Option<String>,
     armed_at: u64,
+    /// idle | active | expired | pending | recovery_required | unreadable | corrupted
+    state: String,
+    pending: bool,
+    watcher_ready: bool,
+    recovery_required: bool,
+    /// Why the public status record could not be read, when it could not be.
+    status_error: Option<String>,
+    /// Non-critical focus-page warning (e.g. port 80 busy).
+    focus_page_error: Option<String>,
+}
+
+fn phase_name(phase: blocker::SessionPhase) -> &'static str {
+    match phase {
+        blocker::SessionPhase::Idle => "idle",
+        blocker::SessionPhase::Active => "active",
+        blocker::SessionPhase::Expired => "expired",
+        blocker::SessionPhase::Pending => "pending",
+        blocker::SessionPhase::RecoveryRequired => "recovery_required",
+        blocker::SessionPhase::Unreadable => "unreadable",
+        blocker::SessionPhase::Corrupted => "corrupted",
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -191,37 +215,54 @@ fn save_state(app: AppHandle, state: AppState) -> Result<(), String> {
 fn block_status() -> BlockStatus {
     // Read one authoritative snapshot instead of mixing a persisted preference
     // file with session state: those can disagree while a block is running.
-    let snapshot = blocker::session_snapshot();
+    //
+    // `session_view` reads the published status record, which the unprivileged
+    // desktop process is allowed to read. The privileged `session.json` is
+    // root-only, and treating its permission error as "no block" was exactly
+    // the bug that made the GUI report a stale, inactive session.
+    let view = blocker::session_view();
     let blocked = blocker::hosts::is_blocked();
-    let active = snapshot.as_ref().is_some_and(|state| state.active) && blocked;
-    let mode = snapshot
-        .as_ref()
-        .map(|state| state.mode.as_str().to_string())
-        .unwrap_or_else(|| blocker::load_mode().as_str().to_string());
-    let sites = snapshot
-        .as_ref()
-        .map(|state| state.domains.clone())
-        .unwrap_or_else(blocker::hosts::load_domains);
+    let has_session = matches!(
+        view.phase,
+        blocker::SessionPhase::Active
+            | blocker::SessionPhase::Pending
+            | blocker::SessionPhase::RecoveryRequired
+            | blocker::SessionPhase::Expired
+    );
+    let active = view.phase == blocker::SessionPhase::Active && view.active && blocked;
+    let mode = if has_session {
+        view.mode
+    } else {
+        blocker::load_mode()
+    };
+    let sites = if has_session {
+        view.domains.clone()
+    } else {
+        blocker::hosts::load_domains()
+    };
+    let recovery_error = blocker::recovery_error().or_else(|| view.error.clone());
 
     BlockStatus {
         active,
-        remaining: if active {
-            snapshot.as_ref().map(|state| state.remaining).unwrap_or(0)
-        } else {
-            0
-        },
+        remaining: if active { view.remaining } else { 0 },
         elevated_ready: elevation_available(),
         stale: blocked && !active,
-        ends_at: if active {
-            snapshot.as_ref().map(|state| state.ends_at).unwrap_or(0)
-        } else {
-            0
-        },
-        mode,
+        ends_at: if active { view.ends_at } else { 0 },
+        mode: mode.as_str().to_string(),
         sites,
-        recovery_error: blocker::recovery_error(),
-        session_id: snapshot.as_ref().map(|state| state.session_id.clone()),
-        armed_at: snapshot.as_ref().map(|state| state.armed_at).unwrap_or(0),
+        recovery_error,
+        session_id: if has_session && !view.session_id.is_empty() {
+            Some(view.session_id.clone())
+        } else {
+            None
+        },
+        armed_at: if has_session { view.armed_at } else { 0 },
+        state: phase_name(view.phase).to_string(),
+        pending: view.pending,
+        watcher_ready: view.watcher_ready,
+        recovery_required: view.recovery_required,
+        status_error: view.error,
+        focus_page_error: blocker::focus_page_error(),
     }
 }
 
@@ -240,6 +281,8 @@ fn block_satisfies(seconds: u64, sites: Vec<String>, mode: String) -> Option<u64
 /// page does not. Reports what it did so the UI can say so.
 #[tauri::command]
 async fn reconcile_block() -> Result<String, String> {
+    // `pending_block` is read-only. Migration, journal reconciliation and
+    // watcher restoration all happen inside the elevated helper's `resume`.
     match blocker::pending_block() {
         blocker::Pending::None => Ok("none".to_string()),
         blocker::Pending::Expired => {
@@ -256,6 +299,12 @@ async fn reconcile_block() -> Result<String, String> {
                 .await
                 .map_err(|error| error.to_string())??;
             Ok("resumed".to_string())
+        }
+        blocker::Pending::RecoveryRequired => {
+            tauri::async_runtime::spawn_blocking(move || elevate(&["resume".to_string()]))
+                .await
+                .map_err(|error| error.to_string())??;
+            Ok("recovered".to_string())
         }
     }
 }
@@ -465,10 +514,16 @@ fn elevate(_args: &[String]) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn apply_block(seconds: u64, sites: Vec<String>, mode: String, absolute_deadline: Option<u64>) -> Result<(), String> {
+async fn apply_block(
+    seconds: u64,
+    sites: Vec<String>,
+    mode: String,
+    deadline_unix_seconds: Option<u64>,
+) -> Result<(), String> {
     if seconds == 0 {
         return Err("Pick a block length first.".to_string());
     }
+    let seconds = u64::from(seconds.min(365 * 24 * 3600));
 
     // Validate at the Tauri boundary using the same authoritative pipeline as
     // the elevated helper. Invalid entries are rejected, never silently dropped:
@@ -493,9 +548,16 @@ async fn apply_block(seconds: u64, sites: Vec<String>, mode: String, absolute_de
         None => return Err("Unknown block mode.".to_string()),
     };
 
-    if let Some(deadline) = absolute_deadline {
-        if deadline <= blocker::now_secs() {
+    // Field names carry their units all the way from the DOM to the helper: the
+    // old `absoluteDeadline` was milliseconds and was rejected as out of range.
+    if let Some(deadline) = deadline_unix_seconds {
+        let now = blocker::now_secs();
+        if deadline <= now {
             return Err("The scheduled window already ended; the block was not started.".to_string());
+        }
+        let year = 365u64 * 24 * 3600;
+        if deadline > now.saturating_add(year) {
+            return Err("That deadline is further away than one year; the block was not started.".to_string());
         }
     }
 
@@ -513,7 +575,7 @@ async fn apply_block(seconds: u64, sites: Vec<String>, mode: String, absolute_de
             file.to_string_lossy().into_owned(),
             mode.as_str().to_string(),
         ];
-        if let Some(deadline) = absolute_deadline {
+        if let Some(deadline) = deadline_unix_seconds {
             args.push(deadline.to_string());
         }
         let result = elevate(&args);
@@ -549,12 +611,17 @@ impl Drop for InFlight {
 }
 
 #[tauri::command]
-async fn clear_block(keystrokes: u64) -> Result<(), String> {
+async fn clear_block(keystrokes: u64, session_id: Option<String>) -> Result<(), String> {
     // Same rule the elevated helper applies; checked here too so a locked early
     // exit fails with a clear message instead of a password prompt.
     blocker::check_passphrase(keystrokes)?;
+    let expected = session_id.filter(|value| !value.is_empty());
     tauri::async_runtime::spawn_blocking(move || {
-        elevate(&["clear".to_string(), keystrokes.to_string()])?;
+        let mut args = vec!["clear".to_string(), keystrokes.to_string()];
+        if let Some(expected) = expected {
+            args.push(expected);
+        }
+        elevate(&args)?;
         wait_until(false)
     })
     .await
@@ -675,101 +742,13 @@ fn reveal_folder(_path: &std::path::Path) -> Result<(), String> {
 /// UAC) and never starts the GUI.
 fn run_elevated_helper(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
-        Some("apply") => {
-            let seconds = args
-                .get(1)
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(0);
-            if seconds == 0 {
-                eprintln!("Missing block length; the block was not started.");
-                return 1;
+        Some("apply") => match helper_apply(&args[1..]) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("{error}");
+                1
             }
-
-            let domains_path = args.get(2).cloned().unwrap_or_default();
-            let mut raw = None;
-            for _ in 0..20 {
-                if let Ok(content) = fs::read_to_string(&domains_path) {
-                    raw = Some(content);
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
-            // A missing or unreadable list must abort: falling through with an
-            // empty list would block nothing in blacklist mode and the entire
-            // bundled list in whitelist mode.
-            let Some(raw) = raw else {
-                eprintln!("Could not read the domain list; the block was not started.");
-                return 1;
-            };
-
-            // Validate every domain at the privileged boundary — never trust
-            // the frontend. An invalid entry aborts the whole request instead of
-            // being dropped: dropping one changes the meaning of a whitelist.
-            let raw_domains: Vec<String> = raw
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_string)
-                .collect();
-            let domains = match blocker::hosts::canonicalize_domains(&raw_domains) {
-                Ok(domains) => domains,
-                Err(error) => {
-                    eprintln!("The domain list was empty or invalid ({error}); the block was not started.");
-                    return 1;
-                }
-            };
-
-            let mode = args
-                .get(3)
-                .and_then(|value| blocker::Mode::parse(value))
-                .unwrap_or(blocker::Mode::Blacklist);
-
-            // Optional absolute deadline (arg 4) - if provided, block ends at this exact wall-clock time
-            let absolute_deadline = args.get(4).and_then(|v| v.parse::<u64>().ok());
-
-            let session = match blocker::arm_block_with_deadline(seconds, absolute_deadline, &domains, mode) {
-                Ok(session) => session,
-                Err(error) => {
-                    eprintln!("Could not arm the block: {error}");
-                    return 1;
-                }
-            };
-
-            // Without a watcher nothing would ever lift the block, so a failed
-            // launch rolls the block back instead of reporting success. Commit
-            // only after the watcher proves it reached its polling loop; a
-            // spawned-but-dead watcher must not leave the transaction open.
-            if let Err(error) = blocker::spawn_detached(
-                &blocker::current_exe(),
-                &["--elevated", "wait", session.as_str()],
-            ) {
-                eprintln!("Could not start the unlock watcher: {error}. Rolling back.");
-                if let Err(rollback) = blocker::rollback_transaction_for_session(&session) {
-                    eprintln!("Could not roll back the block: {rollback}");
-                }
-                return 1;
-            }
-            if !blocker::wait_for_watcher_ready(&session, Duration::from_secs(10)) {
-                eprintln!("The unlock watcher did not start. Rolling back.");
-                if let Err(rollback) = blocker::rollback_transaction_for_session(&session) {
-                    eprintln!("Could not roll back the block: {rollback}");
-                }
-                return 1;
-            }
-            match blocker::finalize_transaction(&session) {
-                Ok(true) => 0,
-                Ok(false) => {
-                    eprintln!("The block transaction could not be committed. Rolling back.");
-                    let _ = blocker::rollback_transaction_for_session(&session);
-                    1
-                }
-                Err(error) => {
-                    eprintln!("Could not commit the block: {error}. Rolling back.");
-                    let _ = blocker::rollback_transaction_for_session(&session);
-                    1
-                }
-            }
-        }
+        },
         Some("probe") => match probe_permissions() {
             Ok(()) => 0,
             Err(error) => {
@@ -777,69 +756,60 @@ fn run_elevated_helper(args: &[String]) -> i32 {
                 1
             }
         },
-        Some("clear") => {
-            let keystrokes = args
-                .get(1)
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(0);
-            if let Err(error) = blocker::check_passphrase(keystrokes) {
+        Some("clear") => match helper_clear(&args[1..]) {
+            Ok(()) => 0,
+            Err(error) => {
                 eprintln!("{error}");
-                return 1;
+                1
             }
-            match blocker::disarm_block() {
-                Ok(()) => 0,
-                Err(error) => {
-                    eprintln!("Could not clear the block: {error}");
-                    1
+        },
+        Some("passphrase") => match args.get(1).map(String::as_str) {
+            Some("1") | Some("0") => {
+                let required = args[1] == "1";
+                match blocker::save_passphrase_required(required) {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("Could not save the passphrase setting: {error}");
+                        1
+                    }
                 }
             }
-        }
-        Some("passphrase") => {
-            let required = args.get(1).map(String::as_str) == Some("1");
-            match blocker::save_passphrase_required(required) {
-                Ok(()) => 0,
-                Err(error) => {
-                    eprintln!("Could not save the passphrase setting: {error}");
-                    1
-                }
+            other => {
+                eprintln!(
+                    "Malformed passphrase setting '{}'; expected 1 or 0.",
+                    other.unwrap_or("")
+                );
+                1
             }
-        }
-        Some("passphrase_len") => {
-            let len = args
-                .get(1)
-                .and_then(|value| value.parse::<u16>().ok())
-                .unwrap_or(blocker::PASSPHRASE_LEN);
-            match blocker::save_passphrase_len(len) {
-                Ok(()) => 0,
-                Err(error) => {
-                    eprintln!("Could not save the passphrase length: {error}");
-                    1
-                }
-            }
-        }
-        Some("resume") => {
-            // Still armed? Re-launch the watcher (as root) so the countdown ends
-            // the block and the focus page is served again. Otherwise nothing to do.
-            let armed = blocker::remaining_seconds().map(|left| left > 0).unwrap_or(false);
-            if !armed || !blocker::hosts::is_blocked() {
-                return 0;
-            }
-            let session = blocker::current_session_id().unwrap_or_default();
-            if let Err(error) = blocker::spawn_detached(
-                &blocker::current_exe(),
-                &["--elevated", "wait", session.as_str()],
-            ) {
-                eprintln!("Could not restore the unlock watcher: {error}");
-                return 1;
-            }
-            if !session.is_empty()
-                && !blocker::wait_for_watcher_ready(&session, Duration::from_secs(10))
+        },
+        Some("passphrase_len") => match args.get(1).map(|value| value.parse::<u16>()) {
+            Some(Ok(len))
+                if (blocker::PASSPHRASE_LEN_MIN..=blocker::PASSPHRASE_LEN_MAX).contains(&len) =>
             {
-                eprintln!("The unlock watcher did not start; the block may not lift on schedule.");
-                return 1;
+                match blocker::save_passphrase_len(len) {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("Could not save the passphrase length: {error}");
+                        1
+                    }
+                }
             }
-            0
-        }
+            _ => {
+                eprintln!(
+                    "Malformed passphrase length; expected a number between {} and {}.",
+                    blocker::PASSPHRASE_LEN_MIN,
+                    blocker::PASSPHRASE_LEN_MAX
+                );
+                1
+            }
+        },
+        Some("resume") => match helper_resume() {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("{error}");
+                1
+            }
+        },
         Some("wait") => {
             blocker::wait_unlock(args.get(1).cloned());
             0
@@ -848,9 +818,212 @@ fn run_elevated_helper(args: &[String]) -> i32 {
     }
 }
 
+/// Start the detached watcher that this binary knows how to run.
+fn spawn_watcher_process(session: &str) -> Result<(), String> {
+    blocker::spawn_detached(
+        &blocker::current_exe(),
+        &["--elevated", "wait", session],
+    )
+    .map_err(|error| format!("Could not start the unlock watcher: {error}"))
+}
+
+/// Roll back a failed replacement and restore the previous session's ability to
+/// expire automatically.
+///
+/// Restoring only the metadata is not enough: the previous watcher exits as
+/// soon as it observes the replacement's session id, so a rollback must start a
+/// new watcher for the restored session and wait until it proves readiness.
+fn rollback_and_restore(session: &str) {
+    match blocker::rollback_transaction_for_session_detailed(session) {
+        Ok(outcome) => {
+            if let Some(previous) = outcome.previous_session
+                && !blocker::watcher_is_ready(&previous)
+            {
+                if let Err(error) = spawn_watcher_process(&previous) {
+                    eprintln!("The previous block was restored but its watcher could not be restarted: {error}");
+                    return;
+                }
+                if !blocker::wait_for_watcher_ready(&previous, Duration::from_secs(10)) {
+                    eprintln!("The previous block was restored but its watcher did not confirm readiness.");
+                }
+            }
+        }
+        Err(error) => eprintln!("Could not roll back the block: {error}"),
+    }
+}
+
+/// `apply <seconds> <domains-file> <mode> [deadline-unix-seconds]`
+///
+/// Runs inside the elevated helper. Every argument is validated strictly: an
+/// invalid mode must never silently become a blacklist, and a malformed deadline
+/// must never silently become "no deadline".
+fn helper_apply(args: &[String]) -> Result<(), String> {
+    if args.len() < 3 || args.len() > 4 {
+        return Err("The elevated block request had the wrong number of arguments.".to_string());
+    }
+
+    let seconds = args[0]
+        .parse::<u64>()
+        .map_err(|_| "Malformed block length; the block was not started.".to_string())?;
+    if seconds == 0 {
+        return Err("Missing block length; the block was not started.".to_string());
+    }
+
+    let domains_path = args[1].as_str();
+    if domains_path.is_empty() {
+        return Err("Missing domain list; the block was not started.".to_string());
+    }
+    let mut raw = None;
+    for _ in 0..20 {
+        if let Ok(content) = fs::read_to_string(domains_path) {
+            raw = Some(content);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    // A missing or unreadable list must abort: falling through with an empty
+    // list would block nothing in blacklist mode and the entire bundled list in
+    // whitelist mode.
+    let Some(raw) = raw else {
+        return Err("Could not read the domain list; the block was not started.".to_string());
+    };
+
+    // Validate every domain at the privileged boundary — never trust the
+    // frontend. An invalid entry aborts the whole request instead of being
+    // dropped: dropping one changes the meaning of a whitelist.
+    let raw_domains: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    let domains = blocker::hosts::canonicalize_domains(&raw_domains)
+        .map_err(|error| format!("The domain list was empty or invalid ({error}); the block was not started."))?;
+
+    let mode = blocker::Mode::parse(&args[2]).ok_or_else(|| {
+        format!(
+            "Unknown block mode '{}'; the block was not started.",
+            args[2]
+        )
+    })?;
+
+    let deadline = match args.get(3) {
+        None => None,
+        Some(value) => {
+            let parsed = value.parse::<u64>().map_err(|_| {
+                format!("Malformed absolute deadline '{value}'; the block was not started.")
+            })?;
+            if parsed == 0 {
+                return Err(
+                    "Malformed absolute deadline; the block was not started.".to_string(),
+                );
+            }
+            Some(parsed)
+        }
+    };
+
+    let outcome = blocker::arm_block_reusing(seconds, deadline, &domains, mode)
+        .map_err(|error| format!("Could not arm the block: {error}"))?;
+
+    if outcome.reused {
+        // The running session already covers this request; a second watcher
+        // would be a duplicate, so nothing is replaced or restarted.
+        return Ok(());
+    }
+    let session = outcome.session_id;
+
+    if blocker::watcher_is_ready(&session) {
+        return commit_session(&session);
+    }
+
+    // Without a watcher nothing would ever lift the block, so a failed launch
+    // rolls the block back instead of reporting success. Commit only after the
+    // watcher proves it reached its polling loop; a spawned-but-dead watcher
+    // must not leave the transaction open.
+    if let Err(error) = spawn_watcher_process(&session) {
+        eprintln!("{error}. Rolling back.");
+        rollback_and_restore(&session);
+        return Err("Could not start the unlock watcher; the block was not started.".to_string());
+    }
+    if !blocker::wait_for_watcher_ready(&session, Duration::from_secs(10)) {
+        eprintln!("The unlock watcher did not start. Rolling back.");
+        rollback_and_restore(&session);
+        return Err("The unlock watcher did not start; the block was not started.".to_string());
+    }
+
+    commit_session(&session)
+}
+
+fn commit_session(session: &str) -> Result<(), String> {
+    match blocker::finalize_transaction(session) {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            rollback_and_restore(session);
+            Err("The block transaction could not be committed; nothing was changed.".to_string())
+        }
+        Err(error) => {
+            rollback_and_restore(session);
+            Err(format!("Could not commit the block: {error}"))
+        }
+    }
+}
+
+/// `clear <keystrokes> [expected-session-id]`
+///
+/// The passphrase check and the disarm happen under one exclusive lock, so no
+/// other process can replace the session in between.
+fn helper_clear(args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args.len() > 2 {
+        return Err("The elevated stop request had the wrong number of arguments.".to_string());
+    }
+    let typed = args[0]
+        .parse::<u64>()
+        .map_err(|_| "Malformed keystroke count; nothing was stopped.".to_string())?;
+    let expected = args.get(1).map(String::as_str).filter(|value| !value.is_empty());
+    blocker::check_passphrase_and_disarm_for(expected, typed)
+        .map_err(|error| format!("Could not clear the block: {error}"))
+}
+
+/// Privileged startup reconciliation: migrate legacy files, reconcile an
+/// interrupted transaction, then restore the watcher for a live session.
+fn helper_resume() -> Result<(), String> {
+    let state = blocker::reconcile_startup()
+        .map_err(|error| format!("Could not reconcile the previous block: {error}"))?;
+    match state {
+        blocker::StartupState::Idle | blocker::StartupState::RolledBack => Ok(()),
+        blocker::StartupState::Active {
+            watcher_missing: false,
+            ..
+        } => Ok(()),
+        blocker::StartupState::Active {
+            session,
+            watcher_missing: true,
+        }
+        | blocker::StartupState::AwaitingWatcher(session) => {
+            spawn_watcher_process(&session)?;
+            if !blocker::wait_for_watcher_ready(&session, Duration::from_secs(10)) {
+                return Err(
+                    "The unlock watcher did not start; the block may not lift on schedule."
+                        .to_string(),
+                );
+            }
+            match blocker::finalize_transaction(&session) {
+                Ok(_) => Ok(()),
+                Err(error) => Err(format!("Could not commit the recovered block: {error}")),
+            }
+        }
+    }
+}
+
 /// Prove the elevated helper can read the hosts file and write beside it, with
 /// no change to the hosts file itself.
 fn probe_permissions() -> Result<(), String> {
+    // Validate the privileged state directory before anything else uses it.
+    blocker::paths::ensure_state_dir().map_err(|error| {
+        format!(
+            "The Blocker state directory is not safe to use: {error}"
+        )
+    })?;
     let hosts = blocker::paths::hosts_path();
     fs::read_to_string(&hosts)
         .map_err(|error| format!("Could not read {}: {error}", hosts.display()))?;

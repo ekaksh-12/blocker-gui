@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Maximum number of simultaneous focus-page connections. A blocked page is a
 /// tiny static response, so a small fixed cap is plenty and keeps a malicious
@@ -13,6 +13,9 @@ const REQUEST_LIMIT: u64 = 8192;
 /// How often the server retries binding port 80 while a replacement watcher
 /// takes ownership of the port from the previous session.
 const BIND_RETRY: Duration = Duration::from_secs(2);
+/// Absolute bound on reading one request. A client that trickles bytes cannot
+/// hold a connection slot indefinitely.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Certificate generation removed: Blocker no longer creates a local CA or
 /// server certificates, so nothing needs to be trusted.
@@ -45,9 +48,11 @@ pub fn start_block_servers_controlled(stop: Arc<AtomicBool>, session: String) {
             let listener = match TcpListener::bind("127.0.0.1:80") {
                 Ok(listener) => listener,
                 Err(error) => {
-                    // Port 80 may still be owned by the previous watcher. Retry
-                    // rather than giving up for the rest of the block.
-                    crate::blocker::record_recovery_error(&format!(
+                    // Port 80 may still be owned by the previous watcher. This is
+                    // a focus-page problem, not a hosts-restoration failure, so
+                    // it is recorded separately and can never hide a real
+                    // recovery error.
+                    crate::blocker::record_focus_page_warning(&format!(
                         "The focus page could not bind 127.0.0.1:80 ({error}); retrying."
                     ));
                     sleep_unless_stopped(&stop, BIND_RETRY);
@@ -55,6 +60,7 @@ pub fn start_block_servers_controlled(stop: Arc<AtomicBool>, session: String) {
                 }
             };
 
+            crate::blocker::clear_focus_page_warning();
             let _ = listener.set_nonblocking(true);
             loop {
                 if stop.load(Ordering::SeqCst) || session_changed(&session) {
@@ -132,11 +138,7 @@ fn handle_plain(mut stream: TcpStream) {
 }
 
 fn serve_http<S: Read + Write>(stream: &mut S) {
-    let mut buf = Vec::with_capacity(1024);
-    {
-        let mut limited = (&mut *stream).take(REQUEST_LIMIT);
-        let _ = limited.read_to_end(&mut buf);
-    }
+    let buf = read_headers(stream);
     let req = String::from_utf8_lossy(&buf);
     let host = req
         .lines()
@@ -167,6 +169,47 @@ fn serve_http<S: Read + Write>(stream: &mut S) {
 
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
+}
+
+/// Read until the end of the HTTP headers, the size limit, or the absolute
+/// deadline.
+///
+/// Browsers keep the connection open while they wait for the response, so
+/// reading to end-of-stream blocked every request until the socket timeout.
+fn read_headers<S: Read>(stream: &mut S) -> Vec<u8> {
+    let started = Instant::now();
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 512];
+
+    while buf.len() < REQUEST_LIMIT as usize {
+        if started.elapsed() >= REQUEST_DEADLINE {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                buf.extend_from_slice(&chunk[..read]);
+                if header_complete(&buf) {
+                    break;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
+fn header_complete(buf: &[u8]) -> bool {
+    buf.windows(4).any(|window| window == b"\r\n\r\n")
+        || buf.windows(2).any(|window| window == b"\n\n")
 }
 
 fn remaining_seconds() -> u64 {
@@ -270,6 +313,66 @@ fn build_block_page(remaining: u64, host: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Returns the whole request on the first read, then fails the test if the
+    /// server asks for more: that proves the reader stopped at the header
+    /// terminator instead of waiting for the connection to close.
+    struct RequestStream {
+        payload: Vec<u8>,
+        sent: bool,
+        output: Vec<u8>,
+    }
+
+    impl Read for RequestStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            assert!(
+                !self.sent,
+                "serve_http read past the HTTP header terminator"
+            );
+            self.sent = true;
+            let len = self.payload.len().min(buf.len());
+            buf[..len].copy_from_slice(&self.payload[..len]);
+            Ok(len)
+        }
+    }
+
+    impl Write for RequestStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_request_is_answered_as_soon_as_its_headers_arrive() {
+        let mut stream = RequestStream {
+            payload: b"GET / HTTP/1.1\r\nHost: youtube.com\r\n\r\nbody-that-must-not-be-read"
+                .to_vec(),
+            sent: false,
+            output: Vec::new(),
+        };
+        let started = Instant::now();
+        serve_http(&mut stream);
+
+        let response = String::from_utf8_lossy(&stream.output);
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(response.contains("youtube.com"));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the response must not wait for the socket timeout"
+        );
+    }
+
+    #[test]
+    fn header_terminator_detection_handles_both_line_endings() {
+        assert!(header_complete(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"));
+        assert!(header_complete(b"GET / HTTP/1.0\nHost: a\n\n"));
+        assert!(!header_complete(b"GET / HTTP/1.1\r\nHost: a\r\n"));
+    }
 
     #[test]
     fn html_escapes_host() {

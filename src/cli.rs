@@ -1,8 +1,12 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
-use crate::blocker::{Unit, kill_all, set_block, set_unblock, show_status, wait_unlock};
+use crate::blocker::{
+    StartupState, Unit, finalize_transaction, kill_all, reconcile_startup, set_block, set_unblock,
+    show_status, spawn_watcher, wait_for_watcher_ready, wait_unlock,
+};
 use crate::hosts::{
     Mode, add_domain, list_domains, normalize_domain, preview_repair_with_fingerprint,
     remove_domain, repair_block, repair_block_if_unchanged, restore_repair_backup,
@@ -64,6 +68,10 @@ enum Commands {
         /// Session that armed the block; a stale watcher refuses to disarm it
         session: Option<String>,
     },
+    /// Internal: reconcile an interrupted block and restart its watcher
+    /// (run at user login via systemd/Task Scheduler/launchd)
+    #[command(hide = true)]
+    Resume,
 }
 
 impl Cli {
@@ -142,6 +150,40 @@ impl Cli {
             },
             Commands::Status => show_status(),
             Commands::WaitUnlock { session } => wait_unlock(session),
+            Commands::Resume => match reconcile_startup() {
+                Ok(StartupState::Idle | StartupState::RolledBack) => {
+                    // Nothing to do
+                }
+                Ok(StartupState::Active {
+                    watcher_missing: false,
+                    ..
+                }) => {
+                    // Watcher already running
+                }
+                Ok(StartupState::Active {
+                    session,
+                    watcher_missing: true,
+                })
+                | Ok(StartupState::AwaitingWatcher(session)) => {
+                    // Spawn watcher and finalize
+                    if let Err(error) = spawn_watcher(&session) {
+                        eprintln!("Failed to spawn watcher: {}", error);
+                        std::process::exit(1);
+                    }
+                    if !wait_for_watcher_ready(&session, Duration::from_secs(10)) {
+                        eprintln!("Watcher did not become ready in time");
+                        std::process::exit(1);
+                    }
+                    if let Err(error) = finalize_transaction(&session) {
+                        eprintln!("Failed to finalize transaction: {}", error);
+                        std::process::exit(1);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("Reconcile failed: {}", error);
+                    std::process::exit(1);
+                }
+            },
         }
     }
 }

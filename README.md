@@ -44,28 +44,39 @@ and to apps that use the system resolver.
   choose (1 to 50,000 keystrokes). The check runs in the elevated helper, so it cannot be skipped
   from the window.
 - **Explained in place** — an ⓘ button beside every setting opens a plain-language explanation.
-- **Survives a reboot** — the hosts entries and the deadline persist, and Blocker reconciles them
-  on launch: an expired block is cleaned up, a block that is still counting down gets its unlock
-  watcher and local focus page back.
+- **Reconciles after a crash or reboot** — the hosts entries and the deadline persist. Opening
+  Blocker reconciles an unfinished transaction journal, lifts a block whose deadline has passed,
+  and restarts the unlock watcher for one that is still counting down. The operating system does
+  **not** restart that watcher by itself: until Blocker is opened again (or `kill` is run) an
+  expired block stays in the hosts file. This is a known limitation, not a background service.
 
 ## Download
 
 Grab the file for your platform from the [latest release](../../releases/latest). Every tag builds
-all three on GitHub Actions:
+all of these on GitHub Actions:
 
 | Platform | Artifact | Notes |
 | --- | --- | --- |
 | Windows 10/11 | `Blocker_*_x64-setup.exe` | NSIS installer. Approve the UAC prompt when a block starts. |
-| Linux | `Blocker_*_amd64.AppImage` | `chmod +x` and run. A `.deb` is published alongside it. |
-
-The downloads contain the desktop app, which embeds the whole engine (hosts writing, both modes,
-the domain feed and the focus-page servers). The standalone `blocker` CLI is not bundled — build it
-with `cargo build --release` and copy `target/release/blocker` somewhere on your `PATH` if you want
-it; every command it offers is also available in the app, including `kill` from the desktop binary.
+| Windows 10/11 | `Blocker_*_x64_en-US.msi` | MSI installer, for managed deployment. |
+| Linux (any) | `Blocker_*_amd64.AppImage` | `chmod +x` and run. |
+| Debian/Ubuntu | `Blocker_*_amd64.deb` | Installs `/usr/bin/blocker-desktop`. |
+| Fedora/RHEL | `Blocker-*-1.x86_64.rpm` | Installs `/usr/bin/blocker-desktop`. |
 | macOS 10.15+ | `Blocker_*_universal.dmg` | Universal (Apple Silicon + Intel). Approve the admin prompt when a block starts. |
 
+`SHA256SUMS` is published beside the installers and lists every one of them. The installers are
+**not code-signed or notarised**: Windows SmartScreen and macOS Gatekeeper will warn on first
+launch, and there is no automatic update channel.
+
+The downloads contain the desktop app, which embeds the whole engine (hosts writing, both modes,
+the domain feed and the focus-page servers). The standalone `blocker` CLI is **not** bundled in any
+installer — build it with `cargo build --release` and copy `target/release/blocker` somewhere on
+your `PATH` if you want it. Every command it offers is also available through the app, including
+`kill` from the desktop binary.
+
 The workflow targets are `ubuntu-22.04`, `windows-latest` and `macos-latest`; see
-[`.github/workflows/release.yml`](.github/workflows/release.yml).
+[`.github/workflows/release.yml`](.github/workflows/release.yml). A release is published only
+after the full CI workflow has passed for the exact commit the tag points at.
 
 ## How a block works
 
@@ -74,10 +85,12 @@ The workflow targets are `ubuntu-22.04`, `windows-latest` and `macos-latest`; se
    macOS, `ShellExecuteExW("runas")` on Windows — re-launches the app in a headless helper mode.
    The caller waits for it to exit and checks its exit code before reporting success.
 3. The helper writes `/etc/blocker/session.json` (a versioned session record replaced
-   atomically), rewrites the marked hosts section, and starts a detached watcher. It then waits
-   for the watcher to confirm it reached its polling loop before committing; a failed write or a
-   watcher that never starts restores the previous hosts file, session and domain list from a
-   durable transaction journal instead of orphaning the block.
+   atomically), publishes a minimal `status.json` that the unprivileged app may read, rewrites the
+   marked hosts section, and starts a detached watcher. It then waits for the watcher to prove it
+   reached its polling loop (a readiness record naming that session and process, checked again
+   under the lock) before deleting the transaction journal; a failed write or a watcher that never
+   starts restores the previous hosts file, session and domain list from that journal instead of
+   orphaning the block.
 4. The watcher lifts the block at the wall-clock unlock time even if you quit the app, and the UI
    also self-heals if it notices an expired block.
 
@@ -98,26 +111,50 @@ Before the first write of a session, a verified copy of the clean hosts file is 
 `/etc/blocker/hosts.original`. It is not rewritten while a block runs, so it always holds the
 file as it was before the block. It is deleted once a restore succeeds. Replacing an existing
 block is transactional: if the new hosts write or session commit fails, the previous hosts file,
-session and domain list are restored byte-for-byte.
+session and domain list are restored — and if the hosts file was edited by something else while
+the transaction was in flight, only Blocker's marked section is reconciled, the unrelated edits are
+kept, and a copy of the changed file is saved as `/etc/blocker/transaction.conflict.*.bak`.
 
 If a managed section is ever damaged (a missing, duplicated or unbalanced marker), cleanup fails
 loudly instead of silently reporting success, and `sudo blocker repair` removes the damaged
 section. Repair writes a verified copy of the damaged file to `/etc/blocker/repair-backups/`
-before touching anything, and `sudo blocker restore [file]` puts the latest (or a named) backup
-back.
+before touching anything. `sudo blocker restore [file]` restores the latest (or a named) backup:
+a marker-free backup is written back byte-for-byte, while a backup that still contains a Blocker
+section contributes only its unrelated entries, so restoring it cannot recreate a block with no
+deadline. The backup file itself is never modified.
+
+### Privileged state and what the app can read
+
+`/etc/blocker` is root-owned and `0755`; only the elevated helper writes there.
+
+| File | Mode | Purpose |
+| --- | --- | --- |
+| `session.json` | `0600` | Authoritative session record. Only privileged code reads it, and every decision about reuse, replacement or disarming is taken from it under the exclusive lock. |
+| `status.json` | `0644` | Display copy: session id, mode, domain list, start and end time, readiness and recovery flags. The unprivileged app reads this. |
+| `domains.txt`, `mode`, `require_passphrase`, `passphrase_len` | `0644` | Preferences the app displays. |
+| `transaction.json`, `transaction.*.bak`, `watcher.ready`, `watcher.pending`, `hosts.original` | `0600` | Rollback material and internal bookkeeping. |
+| `recovery_error`, `focus_page_error` | `0644` | Human-readable errors so the app can show them. |
+
+The block's domain list is therefore visible to other local users on the same machine. It is a list
+of sites you chose to block, not a secret, but it is not private either.
 
 ## The app
 
 | View | What lives there |
 | --- | --- |
 | **Focus** | Ring timer, presets (25/5, 50/10, 90/15), session dots, timer controls, quick blocks (15m–2h), "Stop" with an explicit confirmation, behaviour switches. |
-| **Schedules** | Recurring windows with day toggles and a *blocking now* badge. Stopping a block by hand suppresses that window until it ends. |
+| **Schedules** | Recurring windows with day toggles and a badge driven by the backend: *Scheduled*, *Awaiting authorisation*, *Blocking* or *Cancelled*. A cancelled or manually stopped window is remembered and is not retried. |
 | **Sites** | Add/edit/remove domains, filter, packs. |
 | **Progress** | Today, this week, streak, session count, seven-day chart, recent sessions. |
 | **Settings** | Durations, launch at login, permission test, data reset. |
 
 Keyboard: <kbd>Space</kbd> start/pause, <kbd>1</kbd>–<kbd>5</kbd> switch views, <kbd>Esc</kbd>
 close a dialog.
+
+The Pomodoro timer and the block are separate: pausing, resetting or skipping the timer never
+lifts, shortens or replaces an active block. Only *Stop block* (subject to the passphrase) or the
+block's own deadline ends it. Starting a focus session with *Auto-block* on asks the backend for a
+block first and only starts the countdown once the block is confirmed as active.
 
 ## Command line
 
@@ -162,7 +199,22 @@ GUI is misbehaving. The leftover watcher process notices the missing deadline an
 seconds, which also closes the local focus-page servers.
 
 A reboot alone never lifts a block (the hosts entries and the deadline survive); the app reconciles
-them on its next launch — see the feature list above.
+them on its next launch — see the feature list above. Until then an expired block stays in place,
+because no watcher survives the reboot and Blocker does not install a background service.
+
+### Upgrades and uninstalling
+
+There are no uninstall hooks in any of the packages, and that matters for the hosts file:
+
+- **Upgrading** a package during an active block replaces the executable but leaves
+  `/etc/blocker` alone. The running watcher keeps its deadline, so the block still ends on time.
+- **Uninstalling or deleting the AppImage during an active block** removes the only thing that
+  would lift it. The block then stays in the hosts file. Before removing Blocker, run
+  `sudo blocker-desktop kill` (or the AppImage with `kill`), or afterwards remove the marked
+  section by hand and delete `/etc/blocker/session.json`.
+- `/etc/blocker/hosts.original` is a verified copy of the hosts file from before the block, and
+  every pre-repair copy is kept in `/etc/blocker/repair-backups/`. Those two directories are the
+  recovery route when no Blocker binary is left.
 
 ## Modes: blacklist vs allow-list
 
@@ -229,9 +281,29 @@ tests/               domain normalisation and block-lifecycle tests
   it is unavailable the block still works; blocked requests just fail to connect. HTTPS sites never
   show the page, because a hosts file cannot redirect port 443.
 - **Recovery** — the unlock watcher retries a failed restore every 15 seconds and records the last
-  error in `/etc/blocker/recovery_error` (shown in the app and by `blocker status`). If you ever
-  need to intervene by hand, `/etc/blocker/hosts.original` is the pre-block file.
+  error in `/etc/blocker/recovery_error` (shown in the app and by `blocker status`). A busy port 80
+  is recorded separately in `/etc/blocker/focus_page_error` and never replaces a recovery error. If
+  you ever need to intervene by hand, `/etc/blocker/hosts.original` is the pre-block file.
 - **Schedules only fire while the app is running** — enable *Launch at login* in Settings.
+- **DNS and resolver caching** — Blocker flushes the system resolver cache after a change
+  (`resolvectl`/`systemd-resolve` on Linux, `dscacheutil` + `mDNSResponder` on macOS,
+  `ipconfig /flushdns` on Windows), but browsers with their own DNS cache, DNS-over-HTTPS or an
+  application-level resolver (Chrome's secure DNS, Firefox DoH, some Electron apps) can keep
+  resolving a blocked name until their own cache expires.
+
+## Known limitations
+
+- **Subdomains are limited.** A hosts file has no wildcards. Blacklist mode adds `www.`, `m.`,
+  `mobile.` and `app.` variants of each entry; any other subdomain is not covered.
+- **Allow-list mode is approximate.** It denies the bundled top-100k feed except the domains you
+  allow, so anything outside that feed still resolves.
+- **HTTPS never shows the focus page.** A hosts file changes name resolution, not the port, so
+  `https://` requests go to `127.0.0.1:443` and fail to connect. The page is plain HTTP on port 80.
+- **No background recovery service.** An expired block is restored by the watcher, by opening the
+  app, or by `kill`. A crash of both the watcher and the app leaves the block until one of those
+  happens.
+- **No signing or notarisation.** The installers are unsigned; SmartScreen and Gatekeeper warn.
+- **The domain list is visible to other local users** through `status.json` (see above).
 
 ## License
 

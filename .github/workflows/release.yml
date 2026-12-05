@@ -10,8 +10,51 @@ permissions:
   contents: write
 
 jobs:
+  # Publication must depend on the full CI workflow having passed for the exact
+  # commit being released, not on a result from another commit and not on the
+  # build alone. CI is triggered by the push to main, so a tag for the same
+  # commit waits for that run (and fails if it did not pass).
+  verify:
+    name: Verify CI for this exact commit
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    if: startsWith(github.ref, 'refs/tags/')
+    steps:
+      - name: Wait for a successful CI run on ${{ github.sha }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 1800))
+          while true; do
+            conclusion=$(gh api \
+              "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&per_page=100" \
+              --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")]
+                    | sort_by(.created_at) | last | .conclusion // "pending"')
+            case "$conclusion" in
+              success)
+                echo "CI passed for $SHA"
+                exit 0
+                ;;
+              failure|cancelled|timed_out|action_required|stale)
+                echo "::error::CI concluded '$conclusion' for $SHA; refusing to publish"
+                exit 1
+                ;;
+            esac
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::Timed out waiting for CI on $SHA; refusing to publish"
+              exit 1
+            fi
+            sleep 20
+          done
+
   build:
     name: Build ${{ matrix.label }}
+    needs: verify
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -19,12 +62,15 @@ jobs:
           - label: linux-x86_64
             os: ubuntu-22.04
             args: ""
+            expected: 3
           - label: windows-x86_64
             os: windows-latest
             args: ""
+            expected: 2
           - label: macos-universal
             os: macos-latest
             args: "--target universal-apple-darwin"
+            expected: 1
 
     runs-on: ${{ matrix.os }}
 
@@ -101,8 +147,10 @@ jobs:
               found=$((found + 1))
             done
           done
-          if [ "$found" -eq 0 ]; then
-            echo "::error::No Blocker installers were produced"
+          # Each platform must produce its complete installer set, not just
+          # something: AppImage+deb+rpm, msi+exe, or dmg.
+          if [ "$found" -lt "${{ matrix.expected }}" ]; then
+            echo "::error::Expected at least ${{ matrix.expected }} installers but found $found"
             exit 1
           fi
           ls -lh dist
@@ -116,8 +164,9 @@ jobs:
 
   publish:
     name: Publish release
-    needs: build
+    needs: [verify, build]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     if: startsWith(github.ref, 'refs/tags/')
     steps:
       - uses: actions/download-artifact@v4

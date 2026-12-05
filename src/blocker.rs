@@ -124,23 +124,25 @@ impl SessionState {
         &self.session_id
     }
 
-    fn into_snapshot(self) -> SessionSnapshot {
-        let remaining = self.unlock_at.saturating_sub(now_secs());
-        SessionSnapshot {
-            session_id: self.session_id,
-            mode: self.mode,
-            domains: self.domains,
-            armed_at: self.armed_at,
-            ends_at: self.unlock_at,
-            remaining,
-            active: remaining > 0,
-        }
-    }
-
-    /// Atomically remove session state and any legacy backup.
+    /// Remove the authoritative session state.
+    ///
+    /// A deletion failure is reported, never swallowed: a restoration that
+    /// claims success while the deadline file survives would leave an
+    /// unmanaged block behind after the next reconciliation.
     pub(crate) fn remove_atomic() -> io::Result<()> {
-        let _ = fs::remove_file(Self::path());
-        let _ = fs::remove_file(Self::backup_path());
+        for path in [Self::path(), Self::backup_path()] {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("could not remove {}: {error}", path.display()),
+                    ));
+                }
+            }
+        }
+        sync_state_dir();
         Ok(())
     }
 }
@@ -156,9 +158,139 @@ pub(crate) enum SessionRead {
     Unreadable(String),
 }
 
-/// Authoritative snapshot of the running session, for the desktop status view.
+// ---------------------------------------------------------------------------
+// Public status snapshot
+// ---------------------------------------------------------------------------
+
+/// Read-only derivative of the authoritative session state that the ordinary
+/// desktop process is allowed to read.
+///
+/// `session.json` is deliberately `0600` and root-owned: writing it, and every
+/// decision based on it, happens only inside the elevated helper while the
+/// exclusive lock is held. The GUI still needs to *display* the block, so this
+/// record is published `0644` after a durable commit. It is never trusted for a
+/// privileged decision — reuse, replacement and disarming are all re-decided
+/// from `session.json` under the lock.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicStatus {
+    version: u32,
+    session_id: String,
+    mode: Mode,
+    domains: Vec<String>,
+    armed_at: u64,
+    ends_at: u64,
+    /// A transaction is committed but its watcher has not confirmed readiness.
+    pending: bool,
+    /// The watcher for this session proved it reached its recovery loop.
+    watcher_ready: bool,
+    /// A crash left work for the privileged recovery path.
+    recovery_required: bool,
+}
+
+impl PublicStatus {
+    const CURRENT_VERSION: u32 = 1;
+
+    fn from_state(
+        state: &SessionState,
+        pending: bool,
+        watcher_ready: bool,
+        recovery_required: bool,
+    ) -> Self {
+        Self {
+            version: Self::CURRENT_VERSION,
+            session_id: state.session_id.clone(),
+            mode: state.mode,
+            domains: state.domains.clone(),
+            armed_at: state.armed_at,
+            ends_at: state.unlock_at,
+            pending,
+            watcher_ready,
+            recovery_required,
+        }
+    }
+
+    fn publish(&self) -> io::Result<()> {
+        let content =
+            serde_json::to_vec(self).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        crate::hosts::write_public_file(&paths::status_path(), &content)
+    }
+
+    fn remove() -> io::Result<()> {
+        match fs::remove_file(paths::status_path()) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read() -> StatusRead {
+        let raw = match fs::read_to_string(paths::status_path()) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return StatusRead::Idle,
+            Err(error) => return StatusRead::Unreadable(error.to_string()),
+        };
+        match serde_json::from_str::<PublicStatus>(&raw) {
+            Ok(status) => {
+                if status.version > Self::CURRENT_VERSION {
+                    StatusRead::UnsupportedVersion(status.version)
+                } else if status.version == 0 || status.session_id.is_empty() || status.ends_at == 0
+                {
+                    StatusRead::Corrupted("missing required fields".to_string())
+                } else {
+                    StatusRead::Present(status)
+                }
+            }
+            Err(error) => StatusRead::Corrupted(error.to_string()),
+        }
+    }
+
+    fn phase(&self) -> SessionPhase {
+        if self.recovery_required {
+            SessionPhase::RecoveryRequired
+        } else if self.pending {
+            SessionPhase::Pending
+        } else if self.ends_at > now_secs() {
+            SessionPhase::Active
+        } else {
+            SessionPhase::Expired
+        }
+    }
+}
+
+/// Result of reading the public status record.
+#[derive(Debug, Clone)]
+enum StatusRead {
+    Idle,
+    Present(PublicStatus),
+    Unreadable(String),
+    Corrupted(String),
+    UnsupportedVersion(u32),
+}
+
+/// Every state the desktop must be able to tell apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionPhase {
+    /// No session and no known block.
+    Idle,
+    /// A session whose deadline is still in the future.
+    Active,
+    /// A session record whose deadline has passed.
+    Expired,
+    /// Committed, but the watcher has not confirmed readiness yet.
+    Pending,
+    /// A crash left work for the privileged recovery path.
+    RecoveryRequired,
+    /// The status record exists but cannot be read (permissions, I/O).
+    Unreadable,
+    /// The status record is not valid JSON or lacks required fields.
+    Corrupted,
+}
+
+/// Snapshot of the running session, for the desktop status view and the CLI.
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionSnapshot {
+    pub phase: SessionPhase,
     pub session_id: String,
     pub mode: Mode,
     pub domains: Vec<String>,
@@ -166,6 +298,11 @@ pub struct SessionSnapshot {
     pub ends_at: u64,
     pub remaining: u64,
     pub active: bool,
+    pub pending: bool,
+    pub watcher_ready: bool,
+    pub recovery_required: bool,
+    /// Why the status could not be read, when it could not be.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -202,9 +339,138 @@ pub fn duration_seconds(amount: u64, unit: Unit) -> Result<u64, String> {
     Ok(seconds)
 }
 
-/// Read the armed unlock timestamp from the session state, if any.
+/// Publish the current session for unprivileged readers.
+///
+/// Must be called while the exclusive lock is held, immediately after the
+/// authoritative record changes.
+fn publish_status(
+    state: &SessionState,
+    pending: bool,
+    watcher_ready: bool,
+    recovery_required: bool,
+) -> io::Result<()> {
+    PublicStatus::from_state(state, pending, watcher_ready, recovery_required).publish()
+}
+
+/// Best-effort variant used while unwinding a failure: the hosts file is more
+/// important than the display record, so a publish failure is reported but does
+/// not replace the original error.
+fn publish_status_best_effort(
+    state: &SessionState,
+    pending: bool,
+    watcher_ready: bool,
+    recovery_required: bool,
+) {
+    if let Err(error) = publish_status(state, pending, watcher_ready, recovery_required) {
+        record_recovery_error(&format!(
+            "The session status could not be published ({error}); the block itself is unaffected."
+        ));
+    }
+}
+
+fn remove_published_status() -> io::Result<()> {
+    PublicStatus::remove()
+}
+
+/// Snapshot built only from the public status record, so the unprivileged
+/// desktop process never needs read access to the root-owned session file.
+pub fn session_view() -> SessionSnapshot {
+    let now = now_secs();
+    match PublicStatus::read() {
+        StatusRead::Idle => SessionSnapshot {
+            phase: SessionPhase::Idle,
+            session_id: String::new(),
+            mode: Mode::Blacklist,
+            domains: Vec::new(),
+            armed_at: 0,
+            ends_at: 0,
+            remaining: 0,
+            active: false,
+            pending: false,
+            watcher_ready: false,
+            recovery_required: false,
+            error: None,
+        },
+        StatusRead::Present(status) => {
+            let remaining = status.ends_at.saturating_sub(now);
+            let phase = status.phase();
+            SessionSnapshot {
+                phase,
+                session_id: status.session_id,
+                mode: status.mode,
+                domains: status.domains,
+                armed_at: status.armed_at,
+                ends_at: status.ends_at,
+                remaining,
+                active: phase == SessionPhase::Active && remaining > 0,
+                pending: status.pending,
+                watcher_ready: status.watcher_ready,
+                recovery_required: status.recovery_required,
+                error: None,
+            }
+        }
+        StatusRead::Unreadable(reason) => SessionSnapshot {
+            phase: SessionPhase::Unreadable,
+            session_id: String::new(),
+            mode: Mode::Blacklist,
+            domains: Vec::new(),
+            armed_at: 0,
+            ends_at: 0,
+            remaining: 0,
+            active: false,
+            pending: false,
+            watcher_ready: false,
+            recovery_required: false,
+            error: Some(reason),
+        },
+        StatusRead::Corrupted(reason) => SessionSnapshot {
+            phase: SessionPhase::Corrupted,
+            session_id: String::new(),
+            mode: Mode::Blacklist,
+            domains: Vec::new(),
+            armed_at: 0,
+            ends_at: 0,
+            remaining: 0,
+            active: false,
+            pending: false,
+            watcher_ready: false,
+            recovery_required: false,
+            error: Some(reason),
+        },
+        StatusRead::UnsupportedVersion(version) => SessionSnapshot {
+            phase: SessionPhase::Corrupted,
+            session_id: String::new(),
+            mode: Mode::Blacklist,
+            domains: Vec::new(),
+            armed_at: 0,
+            ends_at: 0,
+            remaining: 0,
+            active: false,
+            pending: false,
+            watcher_ready: false,
+            recovery_required: false,
+            error: Some(format!("unsupported status version {version}")),
+        },
+    }
+}
+
+/// Snapshot of a session that exists, in any phase other than idle/unreadable.
+pub fn session_snapshot() -> Option<SessionSnapshot> {
+    let view = session_view();
+    match view.phase {
+        SessionPhase::Idle | SessionPhase::Unreadable | SessionPhase::Corrupted => None,
+        _ => Some(view),
+    }
+}
+
+/// Read the armed unlock timestamp, if a session is still counting down.
 pub fn armed_until() -> Option<u64> {
-    SessionState::read().map(|s| s.unlock_at)
+    let view = session_view();
+    if view.phase == SessionPhase::Active {
+        Some(view.ends_at)
+    } else {
+        None
+    }
 }
 
 /// Seconds left until the block lifts. `None` when nothing is armed.
@@ -212,9 +478,10 @@ pub fn remaining_seconds() -> Option<u64> {
     armed_until().map(|at| at.saturating_sub(now_secs()))
 }
 
-/// Authoritative snapshot of the current session, if one exists.
-pub fn session_snapshot() -> Option<SessionSnapshot> {
-    SessionState::read().map(SessionState::into_snapshot)
+/// Privileged-only: seconds left according to the root-owned session record.
+/// Used where a tampered public snapshot must not influence the decision.
+fn remaining_seconds_authoritative() -> io::Result<Option<u64>> {
+    Ok(SessionState::read_strict()?.map(|state| state.unlock_at.saturating_sub(now_secs())))
 }
 
 /// State of a block found on disk at startup, before anything has reconciled it.
@@ -224,27 +491,32 @@ pub enum Pending {
     None,
     /// Hosts blocked and the deadline is still in the future.
     Active,
-    /// Hosts blocked but the deadline is gone or already passed, so nothing
-    /// would lift it any more (the watcher died with a reboot or a crash).
+    /// Hosts blocked and no session will lift it any more.
     Expired,
+    /// Hosts blocked but the status cannot be read, or a crash left recovery
+    /// work behind. Only the elevated helper can decide what to do.
+    RecoveryRequired,
 }
 
 /// A reboot keeps `/etc/hosts` and the deadline but kills the watcher, so the
 /// app reconciles this on launch.
+///
+/// This is read-only: it runs in the ordinary desktop process and must never
+/// try to take the privileged lock or migrate legacy files. The elevated
+/// `resume` operation performs both of those.
 pub fn pending_block() -> Pending {
-    let _ = migrate_legacy_state();
     let blocked = crate::hosts::is_blocked();
-
-    match SessionState::classify() {
-        SessionRead::Active(state) if blocked => {
-            let _ = state;
-            Pending::Active
+    if !blocked {
+        return Pending::None;
+    }
+    match session_view().phase {
+        SessionPhase::Active | SessionPhase::Pending => Pending::Active,
+        SessionPhase::Expired => Pending::Expired,
+        SessionPhase::RecoveryRequired | SessionPhase::Unreadable | SessionPhase::Corrupted => {
+            Pending::RecoveryRequired
         }
-        SessionRead::Expired(_) | SessionRead::Corrupted(_) if blocked => Pending::Expired,
-        _ => {
-            let remaining = remaining_seconds();
-            classify(blocked, remaining)
-        }
+        // Blocked hosts with no usable status: never report "nothing blocked".
+        SessionPhase::Idle => classify(true, None),
     }
 }
 
@@ -258,18 +530,79 @@ fn classify(blocked: bool, remaining: Option<u64>) -> Pending {
     }
 }
 
+/// What a privileged startup reconciliation found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupState {
+    /// Nothing is blocked.
+    Idle,
+    /// A live session; `watcher_missing` means no live watcher owns it.
+    Active {
+        session: String,
+        watcher_missing: bool,
+    },
+    /// A durable session whose watcher never confirmed readiness. Its journal
+    /// is retained until a watcher takes ownership.
+    AwaitingWatcher(String),
+    /// An uncommitted transaction was rolled back.
+    RolledBack,
+}
+
+/// Privileged startup path: migrate legacy state, reconcile an interrupted
+/// transaction, and report whether a live session needs its watcher restored.
+///
+/// The ordinary desktop process must not run this — it takes the privileged
+/// lock and writes privileged files. The elevated `resume` operation does.
+pub fn reconcile_startup() -> io::Result<StartupState> {
+    let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
+    let _ = migrate_legacy_state_locked()?;
+
+    match recover_interrupted_transaction_locked()? {
+        Recovery::AwaitingWatcher(session) => return Ok(StartupState::AwaitingWatcher(session)),
+        Recovery::RolledBack | Recovery::None => {}
+    }
+
+    if !crate::hosts::is_blocked() {
+        return Ok(StartupState::Idle);
+    }
+
+    let Some(state) = SessionState::read_strict()? else {
+        // Fail loudly instead of abandoning an unmanaged block.
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The hosts file is still blocked but the session metadata is missing. Run `blocker repair` to recover, or stop the block to restore the hosts file.",
+        ));
+    };
+
+    if state.unlock_at <= now_secs() {
+        // Expired while nothing was watching it: lift it now.
+        disarm_locked()?;
+        return Ok(StartupState::Idle);
+    }
+
+    let watcher_missing = !watcher_is_ready(&state.session_id);
+    publish_status(&state, false, !watcher_missing, false)?;
+    Ok(StartupState::Active {
+        session: state.session_id.clone(),
+        watcher_missing,
+    })
+}
+
 /// Persisted mode, so the CLI follows whatever the desktop app last used.
+///
+/// The mode is not a secret and the GUI displays it, so it is published `0644`;
+/// only the elevated helper can write it because the directory is root-owned.
 pub fn save_mode(mode: Mode) -> io::Result<()> {
-    fs::create_dir_all(paths::state_dir())?;
-    crate::hosts::write_private_file(&paths::mode_path(), mode.as_str().as_bytes())
+    paths::ensure_state_dir()?;
+    crate::hosts::write_public_file(&paths::mode_path(), mode.as_str().as_bytes())
 }
 
 pub fn load_mode() -> Mode {
-    // If there's an active session, use its mode (authoritative).
-    if let Some(state) = SessionState::read()
-        && state.unlock_at > now_secs()
-    {
-        return state.mode;
+    // If there's an active session, use its mode. The public snapshot is
+    // sufficient here: this only drives display defaults, never a privileged
+    // decision.
+    let view = session_view();
+    if view.phase == SessionPhase::Active {
+        return view.mode;
     }
     // Fall back to persisted mode file.
     fs::read_to_string(paths::mode_path())
@@ -289,15 +622,29 @@ fn mode_from_file() -> Mode {
 pub fn save_passphrase_required(required: bool) -> io::Result<()> {
     let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
     // Prevent passphrase changes while a block is active so an armed session
-    // cannot be weakened mid-block.
-    if remaining_seconds().map(|left| left > 0).unwrap_or(false) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Passphrase settings cannot be changed while a block is active.",
-        ));
+    // cannot be weakened mid-block. This reads the root-owned record, not the
+    // public display copy, so an edited snapshot cannot unlock the setting.
+    match remaining_seconds_authoritative() {
+        Ok(Some(left)) if left > 0 => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Passphrase settings cannot be changed while a block is active.",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Cannot tell whether a block is active ({error}); refusing to change the passphrase setting."
+                ),
+            ));
+        }
     }
-    fs::create_dir_all(paths::state_dir())?;
-    crate::hosts::write_private_file(
+    paths::ensure_state_dir()?;
+    // The flag and the length are configuration, not secrets; the GUI reads
+    // them to render the setting, so they are published `0644`.
+    crate::hosts::write_public_file(
         &paths::passphrase_path(),
         if required { b"1" } else { b"0" },
     )
@@ -313,15 +660,26 @@ pub fn passphrase_required() -> bool {
 pub fn save_passphrase_len(len: u16) -> io::Result<()> {
     let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
     // Prevent passphrase changes while a block is active.
-    if remaining_seconds().map(|left| left > 0).unwrap_or(false) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Passphrase length cannot be changed while a block is active.",
-        ));
+    match remaining_seconds_authoritative() {
+        Ok(Some(left)) if left > 0 => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Passphrase length cannot be changed while a block is active.",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Cannot tell whether a block is active ({error}); refusing to change the passphrase length."
+                ),
+            ));
+        }
     }
-    fs::create_dir_all(paths::state_dir())?;
+    paths::ensure_state_dir()?;
     let len = len.clamp(PASSPHRASE_LEN_MIN, PASSPHRASE_LEN_MAX);
-    crate::hosts::write_private_file(&paths::passphrase_len_path(), len.to_string().as_bytes())
+    crate::hosts::write_public_file(&paths::passphrase_len_path(), len.to_string().as_bytes())
 }
 
 /// Configured passphrase length, falling back to the default when unset.
@@ -434,19 +792,53 @@ fn update_journal_stage(stage: TxStage) -> io::Result<()> {
     write_journal(&journal)
 }
 
-fn clear_transaction_files() {
+/// Flush the state directory after a rename/remove so a crash cannot resurrect
+/// a completed transaction on filesystems that defer metadata writes.
+fn sync_state_dir() {
+    #[cfg(unix)]
+    {
+        if let Ok(handle) = fs::File::open(paths::state_dir()) {
+            let _ = handle.sync_all();
+        }
+    }
+}
+
+/// Delete the journal and its rollback material. An error is reported: a
+/// journal that survives a "successful" completion would be replayed later.
+fn clear_transaction_files() -> io::Result<()> {
+    let mut failures = Vec::new();
     for path in [
         paths::transaction_path(),
         paths::transaction_hosts_path(),
         paths::transaction_domains_path(),
     ] {
-        let _ = fs::remove_file(path);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => failures.push(format!("{}: {error}", path.display())),
+        }
+    }
+    sync_state_dir();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "could not remove the transaction journal ({})",
+            failures.join("; ")
+        )))
     }
 }
 
-fn clear_watcher_markers() {
-    let _ = fs::remove_file(paths::watcher_ready_path());
-    let _ = fs::remove_file(paths::watcher_pending_path());
+/// Clear only the markers that belong to `session`. A stale watcher must never
+/// delete the readiness record of a newer session.
+fn clear_watcher_markers(session: &str) {
+    let _ = clear_watcher_ready(session);
+    if fs::read_to_string(paths::watcher_pending_path())
+        .map(|value| value.trim() == session)
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_file(paths::watcher_pending_path());
+    }
 }
 
 fn begin_transaction(previous: Option<SessionState>, next: SessionState) -> io::Result<()> {
@@ -485,20 +877,102 @@ fn begin_transaction(previous: Option<SessionState>, next: SessionState) -> io::
     write_journal(&journal)
 }
 
+/// The exact hosts-file content `apply()` produced for `state`, given the file
+/// that existed before the transaction started.
+fn expected_transaction_hosts(previous: &str, state: &SessionState) -> io::Result<String> {
+    let base = crate::hosts::strip_block(previous)?;
+    Ok(crate::hosts::render_managed(
+        &base,
+        state.mode,
+        &state.domains,
+        crate::hosts::detect_eol(previous),
+    ))
+}
+
+/// Copy a hosts file that changed underneath a transaction so the external edits
+/// survive for inspection even though Blocker reconciles them.
+fn preserve_conflict_copy(current: &str) -> Option<PathBuf> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = paths::state_dir().join(format!("transaction.conflict.{stamp}.bak"));
+    match crate::hosts::write_private_file(&path, current.as_bytes()) {
+        Ok(()) => Some(path),
+        Err(error) => {
+            record_recovery_error(&format!(
+                "Could not preserve a copy of the externally changed hosts file: {error}"
+            ));
+            None
+        }
+    }
+}
+
+/// Restore the pre-transaction hosts file without discarding unrelated edits
+/// made while the transaction was in flight.
+///
+/// * Unchanged since our write: restore the previous bytes exactly.
+/// * Changed by someone else: keep their content, remove only Blocker's managed
+///   section, and re-apply the previous session's section (if it had one). A
+///   full copy of their version is retained beside the journal.
+fn restore_hosts_conflict_aware(previous: &str) -> io::Result<()> {
+    let current = fs::read_to_string(paths::hosts_path())?;
+    let Some(journal) = load_journal()? else {
+        // No journal: fall back to an exact restore of the verified backup.
+        return crate::hosts::restore_hosts_content(previous);
+    };
+
+    let expected = expected_transaction_hosts(previous, &journal.next_state)?;
+    if current == expected {
+        return crate::hosts::restore_hosts_content(previous);
+    }
+    if current == previous {
+        // The block was never written; there is nothing to undo.
+        return Ok(());
+    }
+
+    let conflict = preserve_conflict_copy(&current);
+    let base = crate::hosts::strip_block_lenient(&current);
+    let restored = match crate::hosts::extract_managed_section(previous) {
+        Some(section) => {
+            let eol = crate::hosts::detect_eol(&current);
+            let mut out = base;
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push_str(eol);
+            }
+            out.push_str(&section);
+            out
+        }
+        None => base,
+    };
+    crate::hosts::restore_hosts_content(&restored)?;
+
+    if let Some(path) = conflict {
+        record_recovery_error(&format!(
+            "The hosts file was edited outside Blocker during a failed block. Unrelated edits were preserved and a copy of the changed file was saved at {}.",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Restore the files captured by the journal. Assumes the exclusive lock is
 /// already held. On partial failure the journal is kept so the next privileged
 /// operation can retry or surface an explicit recovery-required state.
-fn abort_transaction_locked() -> io::Result<()> {
+///
+/// Returns the previous session id when a previous, still-active session was
+/// restored, so its automatic expiry can be re-established.
+fn abort_transaction_locked() -> io::Result<Option<String>> {
     let Some(journal) = load_journal()? else {
-        return Ok(());
+        return Ok(None);
     };
 
     let mut failures: Vec<String> = Vec::new();
 
     if journal.had_previous_hosts {
         match fs::read_to_string(paths::transaction_hosts_path()) {
-            Ok(content) => {
-                if let Err(error) = crate::hosts::restore_hosts_content(&content) {
+            Ok(previous) => {
+                if let Err(error) = restore_hosts_conflict_aware(&previous) {
                     failures.push(format!("hosts file: {error}"));
                 }
             }
@@ -529,7 +1003,7 @@ fn abort_transaction_locked() -> io::Result<()> {
         match fs::read(paths::transaction_domains_path()) {
             Ok(content) => {
                 if let Err(error) =
-                    crate::hosts::write_private_file(&paths::domains_path(), &content)
+                    crate::hosts::write_public_file(&paths::domains_path(), &content)
                 {
                     failures.push(format!("domain preferences: {error}"));
                 }
@@ -541,39 +1015,76 @@ fn abort_transaction_locked() -> io::Result<()> {
     }
 
     if failures.is_empty() {
-        clear_transaction_files();
-        clear_watcher_markers();
-        Ok(())
-    } else {
+        // The next session never owned the markers; only its own are cleared.
+        clear_watcher_markers(journal.next_state.id());
+        if let Err(error) = clear_transaction_files() {
+            failures.push(format!("transaction journal: {error}"));
+        }
+    }
+
+    if !failures.is_empty() {
         let message = format!(
             "A failed block could not be fully rolled back ({}). The transaction journal was kept for recovery.",
             failures.join("; ")
         );
         record_recovery_error(&message);
-        Err(io::Error::other(message))
+        return Err(io::Error::other(message));
     }
+
+    let restored_previous = match &journal.previous_state {
+        Some(previous) => {
+            publish_status_best_effort(previous, false, watcher_is_ready(previous.id()), false);
+            if previous.unlock_at > now_secs() {
+                Some(previous.session_id.clone())
+            } else {
+                None
+            }
+        }
+        None => {
+            if let Err(error) = remove_published_status() {
+                record_recovery_error(&format!(
+                    "The stale status record could not be removed: {error}"
+                ));
+            }
+            None
+        }
+    };
+    Ok(restored_previous)
+}
+
+/// Outcome of reconciling a journal left behind by a crash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Recovery {
+    /// No journal was present.
+    None,
+    /// Nothing had been committed; the previous state was restored.
+    RolledBack,
+    /// The session is durable but its watcher never confirmed readiness. The
+    /// journal is retained until that watcher takes ownership.
+    AwaitingWatcher(String),
 }
 
 /// Reconcile a transaction left behind by a crash.
 ///
 /// * `Prepared` / `HostsWritten`: the state was never committed, so restore the
 ///   previous session (or nothing) deterministically.
-/// * `StateCommitted` / `AwaitingWatcher`: the new session is durable. Keep it
-///   and record that its watcher still needs to be restarted rather than
-///   silently discarding the user's active block.
-fn recover_interrupted_transaction_locked() -> io::Result<()> {
+/// * `StateCommitted` / `AwaitingWatcher`: the new session is durable. Record
+///   that its watcher still has to be started, but keep the journal and its
+///   rollback material until that watcher actually proves it is running.
+fn recover_interrupted_transaction_locked() -> io::Result<Recovery> {
     let Some(journal) = load_journal()? else {
-        return Ok(());
+        return Ok(Recovery::None);
     };
     match journal.stage {
-        TxStage::Prepared | TxStage::HostsWritten => abort_transaction_locked(),
+        TxStage::Prepared | TxStage::HostsWritten => {
+            abort_transaction_locked()?;
+            Ok(Recovery::RolledBack)
+        }
         TxStage::StateCommitted | TxStage::AwaitingWatcher => {
-            crate::hosts::write_private_file(
-                &paths::watcher_pending_path(),
-                journal.next_state.id().as_bytes(),
-            )?;
-            clear_transaction_files();
-            Ok(())
+            let session = journal.next_state.id().to_string();
+            crate::hosts::write_private_file(&paths::watcher_pending_path(), session.as_bytes())?;
+            publish_status(&journal.next_state, true, watcher_is_ready(&session), true)?;
+            Ok(Recovery::AwaitingWatcher(session))
         }
     }
 }
@@ -605,6 +1116,8 @@ fn migrate_legacy_state_locked() -> io::Result<Option<SessionState>> {
         .unwrap_or_else(new_session_id);
     let state = SessionState::new(session_id, unlock_at, mode_from_file(), domains);
     state.write_atomic()?;
+    // The migrated session must be visible to the unprivileged GUI immediately.
+    publish_status(&state, false, false, false)?;
 
     // Retain legacy files until the new state is durably committed.
     let _ = fs::remove_file(paths::unlock_at_path());
@@ -621,6 +1134,10 @@ fn read_trimmed_u64(path: &Path) -> Option<u64> {
 }
 
 /// Finalise a transaction once its watcher has confirmed readiness.
+///
+/// Readiness is re-verified here, under the lock, rather than trusted from the
+/// caller: finalising deletes the only rollback material, so a process that
+/// merely spawned a watcher must not be able to commit.
 pub fn finalize_transaction(session: &str) -> io::Result<bool> {
     let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
     let Some(journal) = load_journal()? else {
@@ -635,17 +1152,41 @@ pub fn finalize_transaction(session: &str) -> io::Result<bool> {
     ) {
         return Ok(false);
     }
-    clear_transaction_files();
-    // Only one session can be active, and this one now has a ready watcher, so
-    // any older pending-restart marker is obsolete.
-    let _ = fs::remove_file(paths::watcher_pending_path());
+    if !watcher_is_ready(session) {
+        return Ok(false);
+    }
+    clear_transaction_files()?;
+    if fs::read_to_string(paths::watcher_pending_path())
+        .map(|value| value.trim() == session)
+        .unwrap_or(false)
+    {
+        match fs::remove_file(paths::watcher_pending_path()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                record_recovery_error(&format!(
+                    "The pending-watcher marker could not be cleared: {error}"
+                ));
+            }
+        }
+    }
+    publish_status(&journal.next_state, false, true, false)?;
     clear_recovery_error();
     Ok(true)
 }
 
+/// Detailed result of a rollback, so the caller can re-establish the previous
+/// session's watcher with the exec-arguments its own binary understands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackOutcome {
+    pub rolled_back: bool,
+    /// Previous session restored and still counting down, if any.
+    pub previous_session: Option<String>,
+}
+
 /// Roll back a replacement whose watcher never became ready, restoring the
 /// previous valid session when one existed.
-pub fn rollback_transaction_for_session(session: &str) -> io::Result<bool> {
+pub fn rollback_transaction_for_session_detailed(session: &str) -> io::Result<RollbackOutcome> {
     let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
     if let Some(journal) = load_journal()?
         && journal.next_state.id() == session
@@ -657,20 +1198,91 @@ pub fn rollback_transaction_for_session(session: &str) -> io::Result<bool> {
                 | TxStage::AwaitingWatcher
         )
     {
-        abort_transaction_locked()?;
-        return Ok(true);
+        let previous = abort_transaction_locked()?;
+        return Ok(RollbackOutcome {
+            rolled_back: true,
+            previous_session: previous,
+        });
     }
-    rollback_if_session_matches_inner(session)
+    let rolled_back = rollback_if_session_matches_inner(session)?;
+    Ok(RollbackOutcome {
+        rolled_back,
+        previous_session: None,
+    })
 }
 
-/// Wait until the watcher for `session` has written its readiness marker.
+/// Boolean convenience wrapper around
+/// [`rollback_transaction_for_session_detailed`].
+pub fn rollback_transaction_for_session(session: &str) -> io::Result<bool> {
+    Ok(rollback_transaction_for_session_detailed(session)?.rolled_back)
+}
+
+/// Readiness record written by a watcher once it has proved it can reach the
+/// privileged state and has entered its polling loop.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WatcherReadiness {
+    session_id: String,
+    pid: u32,
+    started_at: u64,
+}
+
+fn read_watcher_readiness() -> Option<WatcherReadiness> {
+    let raw = fs::read_to_string(paths::watcher_ready_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let result = unsafe { libc::kill(pid as i32, 0) };
+    if result == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return false;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let mut code: u32 = 0;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+    unsafe { CloseHandle(handle) };
+    // STILL_ACTIVE (259) means the process has not exited.
+    ok != 0 && code == 259
+}
+
+#[cfg(not(any(unix, windows)))]
+fn pid_alive(_pid: u32) -> bool {
+    false
+}
+
+/// True only when the readiness record was written for `session` and the
+/// process that wrote it is still alive. A marker left behind by a watcher that
+/// exited, or by an earlier session, never satisfies a new request.
+pub fn watcher_is_ready(session: &str) -> bool {
+    read_watcher_readiness()
+        .map(|ready| ready.session_id == session && pid_alive(ready.pid))
+        .unwrap_or(false)
+}
+
+/// Wait until a live watcher for `session` has proved readiness.
 pub fn wait_for_watcher_ready(session: &str, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
-        if fs::read_to_string(paths::watcher_ready_path())
-            .map(|value| value.trim() == session)
-            .unwrap_or(false)
-        {
+        if watcher_is_ready(session) {
             return true;
         }
         if Instant::now() >= deadline {
@@ -680,36 +1292,80 @@ pub fn wait_for_watcher_ready(session: &str, timeout: Duration) -> bool {
     }
 }
 
-fn mark_watcher_ready(session: &str) {
-    if session.is_empty() {
-        return;
-    }
-    let _ = crate::hosts::write_private_file(&paths::watcher_ready_path(), session.as_bytes());
+/// Test-support stand-in for a watcher's readiness proof.
+///
+/// Only compiled with `test-overrides`; production code has no way to write a
+/// readiness record without running the watcher loop.
+#[cfg(feature = "test-overrides")]
+#[doc(hidden)]
+pub fn mark_watcher_ready_for_tests(session: &str) {
+    let _ = mark_watcher_ready(session);
 }
 
-fn clear_watcher_ready(session: &str) {
-    if fs::read_to_string(paths::watcher_ready_path())
-        .map(|value| value.trim() == session)
-        .unwrap_or(false)
-    {
-        let _ = fs::remove_file(paths::watcher_ready_path());
+fn mark_watcher_ready(session: &str) -> io::Result<()> {
+    if session.is_empty() {
+        return Ok(());
     }
+    let readiness = WatcherReadiness {
+        session_id: session.to_string(),
+        pid: std::process::id(),
+        started_at: now_secs(),
+    };
+    let content = serde_json::to_vec(&readiness)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    crate::hosts::write_private_file(&paths::watcher_ready_path(), &content)
+}
+
+fn clear_watcher_ready(session: &str) -> io::Result<()> {
+    let mine = read_watcher_readiness()
+        .map(|ready| ready.session_id == session)
+        .or_else(|| {
+            // Legacy marker: plain session text.
+            Some(
+                fs::read_to_string(paths::watcher_ready_path())
+                    .map(|value| value.trim() == session)
+                    .unwrap_or(false),
+            )
+        })
+        .unwrap_or(false);
+    if mine {
+        match fs::remove_file(paths::watcher_ready_path()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Arming / disarming
 // ---------------------------------------------------------------------------
 
-/// Arm a block for `seconds`, writing the domain list, hosts section and the
-/// unlock timestamp. Must run with elevated rights. Returns the session ID the
-/// watcher must be started with.
+/// Result of an arm request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArmOutcome {
+    pub session_id: String,
+    /// The running session already covered the request; nothing was rewritten.
+    pub reused: bool,
+}
+
+/// Test-support commit path: arm a block and finalise it as though a watcher
+/// had confirmed readiness.
 ///
-/// This is the committed form used by the CLI and tests: it finalises the
-/// transaction immediately. Callers that start a watcher should use
-/// [`arm_block_with_deadline`] and finalise only after readiness is confirmed.
+/// This exists only under the `test-overrides` feature. Production callers must
+/// use [`arm_block_with_deadline`] (or [`arm_block_reusing`]) and call
+/// [`finalize_transaction`] only after a real watcher has confirmed readiness;
+/// the readiness check inside `finalize_transaction` would reject this shortcut.
+#[cfg(feature = "test-overrides")]
 pub fn arm_block(seconds: u64, domains: &[String], mode: Mode) -> io::Result<String> {
     let session = arm_block_with_deadline(seconds, None, domains, mode)?;
-    match finalize_transaction(&session) {
+    mark_watcher_ready(&session)?;
+    let committed = finalize_transaction(&session);
+    // No real watcher exists in this helper, so do not leave a readiness record
+    // that would make a later test watcher look like a duplicate.
+    let _ = clear_watcher_ready(&session);
+    match committed {
         Ok(true) => Ok(session),
         Ok(false) => {
             let _ = rollback_transaction_for_session(&session);
@@ -736,6 +1392,31 @@ pub fn arm_block_with_deadline(
     domains: &[String],
     mode: Mode,
 ) -> io::Result<String> {
+    Ok(arm_block_outcome(seconds, absolute_deadline, domains, mode, false)?.session_id)
+}
+
+/// Arm a block, but first let the privileged backend decide — under the lock —
+/// whether the running session already covers the request.
+///
+/// This is the only correct place for the reuse-or-replace decision: an
+/// unprivileged reuse check is advisory, and another process may replace the
+/// session between that check and the write.
+pub fn arm_block_reusing(
+    seconds: u64,
+    absolute_deadline: Option<u64>,
+    domains: &[String],
+    mode: Mode,
+) -> io::Result<ArmOutcome> {
+    arm_block_outcome(seconds, absolute_deadline, domains, mode, true)
+}
+
+fn arm_block_outcome(
+    seconds: u64,
+    absolute_deadline: Option<u64>,
+    domains: &[String],
+    mode: Mode,
+    allow_reuse: bool,
+) -> io::Result<ArmOutcome> {
     let canonical = canonicalize_domains(domains)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
@@ -748,7 +1429,19 @@ pub fn arm_block_with_deadline(
 
     // One process at a time may change the hosts file or the session state.
     let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
-    recover_interrupted_transaction_locked()?;
+    match recover_interrupted_transaction_locked()? {
+        Recovery::AwaitingWatcher(session) => {
+            // A committed session is still waiting for its watcher. Replacing it
+            // now would destroy the only rollback material for that session.
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "A previous block ({session}) is still being recovered. Restart Blocker so its watcher can be restored, then try again."
+                ),
+            ));
+        }
+        Recovery::None | Recovery::RolledBack => {}
+    }
     let _ = migrate_legacy_state_locked()?;
 
     // Re-validate the deadline now that we hold the lock and may have waited.
@@ -785,6 +1478,20 @@ pub fn arm_block_with_deadline(
         }
     };
 
+    if allow_reuse
+        && let Some(existing) = existing_block_satisfies_locked(
+            unlock_at.saturating_sub(now),
+            &canonical,
+            mode,
+            absolute_deadline,
+        )?
+    {
+        return Ok(ArmOutcome {
+            session_id: existing,
+            reused: true,
+        });
+    }
+
     let previous = SessionState::read_strict()?;
     let session_id = new_session_id();
     let next_state = SessionState::new(session_id.clone(), unlock_at, mode, canonical.clone());
@@ -794,13 +1501,23 @@ pub fn arm_block_with_deadline(
     // Hosts first: if this fails nothing has been committed, and the journal can
     // restore the previous hosts file, state and domain preferences exactly.
     if let Err(error) = apply(mode, &canonical) {
-        let rollback = abort_transaction_locked();
-        if let Err(rollback_error) = rollback {
+        if let Err(rollback_error) = abort_transaction_locked() {
             record_recovery_error(&format!(
                 "Block write failed ({error}) and rollback also failed: {rollback_error}"
             ));
         }
         return Err(error);
+    }
+
+    // Deterministic fault injection (test builds only): simulate another process
+    // editing the hosts file between our write and a later rollback.
+    #[cfg(all(debug_assertions, feature = "test-overrides"))]
+    if std::env::var_os("BLOCKER_INJECT_EXTERNAL_HOSTS_EDIT").is_some() {
+        let current = fs::read_to_string(paths::hosts_path())?;
+        fs::write(
+            paths::hosts_path(),
+            format!("{current}10.0.0.7 external.example\n"),
+        )?;
     }
 
     if let Err(error) = update_journal_stage(TxStage::HostsWritten) {
@@ -821,8 +1538,7 @@ pub fn arm_block_with_deadline(
     // Commit the session state. A failure here restores the previous hosts file
     // and session instead of leaving the previous metadata with no entries.
     if let Err(error) = next_state.write_atomic() {
-        let rollback = abort_transaction_locked();
-        if let Err(rollback_error) = rollback {
+        if let Err(rollback_error) = abort_transaction_locked() {
             record_recovery_error(&format!(
                 "Session state write failed ({error}) and rollback also failed: {rollback_error}"
             ));
@@ -839,6 +1555,15 @@ pub fn arm_block_with_deadline(
         return Err(error);
     }
 
+    // The session is durable; publish it for the unprivileged GUI with the
+    // pending flag set so a crash in this window is not mistaken for "idle".
+    if let Err(error) = publish_status(&next_state, true, watcher_is_ready(&session_id), false) {
+        let _ = abort_transaction_locked();
+        return Err(io::Error::other(format!(
+            "Could not publish the session status: {error}"
+        )));
+    }
+
     #[cfg(all(debug_assertions, feature = "test-overrides"))]
     if std::env::var_os("BLOCKER_FAIL_BEFORE_WATCHER").is_some() {
         let _ = abort_transaction_locked();
@@ -846,7 +1571,49 @@ pub fn arm_block_with_deadline(
     }
 
     clear_recovery_error();
-    Ok(session_id)
+    Ok(ArmOutcome {
+        session_id,
+        reused: false,
+    })
+}
+
+/// Privileged reuse test: the running session must cover the request in mode,
+/// canonical domain set and deadline.
+///
+/// For a schedule the caller supplies the absolute deadline; the session then
+/// has to run at least to that exact instant. Reusing a session that would end
+/// earlier would shorten the scheduled window.
+fn existing_block_satisfies_locked(
+    requested_seconds: u64,
+    requested_domains: &[String],
+    requested_mode: Mode,
+    absolute_deadline: Option<u64>,
+) -> io::Result<Option<String>> {
+    if !crate::hosts::is_blocked() {
+        return Ok(None);
+    }
+    let Some(state) = SessionState::read_strict()? else {
+        return Ok(None);
+    };
+    let now = now_secs();
+    if state.unlock_at <= now || state.mode != requested_mode {
+        return Ok(None);
+    }
+    let mut current_domains = state.domains.clone();
+    current_domains.sort();
+    current_domains.dedup();
+    if current_domains != requested_domains {
+        return Ok(None);
+    }
+    let covers = match absolute_deadline {
+        Some(deadline) => state.unlock_at >= deadline,
+        None => state.unlock_at.saturating_sub(now) >= requested_seconds,
+    };
+    if covers {
+        Ok(Some(state.session_id))
+    } else {
+        Ok(None)
+    }
 }
 
 fn new_session_id() -> String {
@@ -859,26 +1626,62 @@ fn new_session_id() -> String {
 
 /// Lift the block while the caller already holds the exclusive lock.
 fn disarm_locked() -> io::Result<()> {
+    // Resolve the session before deleting the records that name it, so only its
+    // own watcher markers are cleared.
+    let session = SessionState::read()
+        .map(|state| state.session_id)
+        .unwrap_or_else(|| session_view().session_id);
+
     clean_block()?;
     SessionState::remove_atomic()?;
-    clear_transaction_files();
-    clear_watcher_markers();
+    clear_transaction_files()?;
+    clear_watcher_markers(&session);
+    remove_published_status()?;
     clear_recovery_error();
+    clear_focus_page_warning();
     Ok(())
 }
 
 /// Lift the block: restore hosts and forget the timestamp and session.
+///
+/// An interrupted transaction is completed by disarming: the user explicitly
+/// asked for the block to end, so restoring the previous session would be the
+/// wrong outcome.
 pub fn disarm_block() -> io::Result<()> {
     let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
-    recover_interrupted_transaction_locked()?;
+    let _ = recover_interrupted_transaction_locked()?;
     disarm_locked()
 }
 
 /// Verify the passphrase and lift the block under a single lock acquisition, so
 /// another process cannot change the session between the check and the act.
 pub fn check_passphrase_and_disarm(typed: u64) -> Result<(), String> {
+    check_passphrase_and_disarm_for(None, typed)
+}
+
+/// Same as [`check_passphrase_and_disarm`], but confined to the session the
+/// caller was looking at. A stale elevation request therefore cannot clear a
+/// different, newer block.
+pub fn check_passphrase_and_disarm_for(
+    expected_session: Option<&str>,
+    typed: u64,
+) -> Result<(), String> {
     let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT).map_err(|error| error.to_string())?;
-    let _ = recover_interrupted_transaction_locked();
+    let _ = recover_interrupted_transaction_locked().map_err(|error| error.to_string())?;
+
+    if let Some(expected) = expected_session {
+        match SessionState::read_strict().map_err(|error| error.to_string())? {
+            Some(state) if state.session_id == expected => {}
+            Some(_) => {
+                return Err(
+                    "The running block changed while you were unlocking; nothing was stopped."
+                        .to_string(),
+                );
+            }
+            None => return Err("That block is no longer active.".to_string()),
+        }
+    }
+
     check_passphrase_locked(typed)?;
     disarm_locked().map_err(|error| error.to_string())
 }
@@ -893,14 +1696,17 @@ fn rollback_if_session_matches_inner(expected_session_id: &str) -> io::Result<bo
         Some(state) if state.session_id == expected_session_id => {
             clean_block()?;
             SessionState::remove_atomic()?;
-            clear_transaction_files();
-            clear_watcher_markers();
+            clear_transaction_files()?;
+            clear_watcher_markers(&state.session_id);
+            remove_published_status()?;
             clear_recovery_error();
             Ok(true)
         }
         Some(_) => Ok(false),
         None => {
-            clear_watcher_ready(expected_session_id);
+            // Missing metadata: this watcher's session is not the authoritative
+            // one any more. It clears only its own marker.
+            clear_watcher_ready(expected_session_id)?;
             Ok(false)
         }
     }
@@ -918,35 +1724,41 @@ pub fn rollback_if_session_matches(expected_session_id: &str) -> io::Result<bool
 ///
 /// The comparison is strict: the actual hosts file must be blocked, and the
 /// mode, canonical domain set and remaining duration must all cover the request.
+/// Advisory reuse check for the unprivileged desktop process.
+///
+/// It reads only the public status snapshot and the (world-readable) hosts file:
+/// it never opens the root-owned lock for writing, so asking this question does
+/// not trigger an elevation prompt. The value returned is advisory — the
+/// privileged backend repeats the comparison under the lock in
+/// [`arm_block_reusing`] before it decides to reuse or replace.
+///
+/// An unreadable or corrupted status record is never reported as reusable.
 pub fn existing_block_satisfies(
     requested_seconds: u64,
     requested_domains: &[String],
     requested_mode: Mode,
 ) -> Option<u64> {
-    let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT).ok()?;
+    let view = session_view();
+    if view.phase != SessionPhase::Active {
+        return None;
+    }
     if !crate::hosts::is_blocked() {
         return None;
     }
-    let state = SessionState::read()?;
-    let now = now_secs();
-    if state.unlock_at <= now {
-        return None;
-    }
-    if state.mode != requested_mode {
+    if view.mode != requested_mode {
         return None;
     }
 
     let requested = canonicalize_domains(requested_domains).ok()?;
-    let mut current_domains = state.domains.clone();
+    let mut current_domains = view.domains.clone();
     current_domains.sort();
     current_domains.dedup();
     if current_domains != requested {
         return None;
     }
 
-    let remaining = state.unlock_at.saturating_sub(now);
-    if remaining >= requested_seconds {
-        Some(remaining)
+    if view.remaining >= requested_seconds {
+        Some(view.remaining)
     } else {
         None
     }
@@ -981,15 +1793,56 @@ pub fn recovery_error() -> Option<String> {
 }
 
 pub(crate) fn record_recovery_error(message: &str) {
-    let _ = fs::create_dir_all(paths::state_dir());
-    let _ = crate::hosts::write_private_file(
-        paths::recovery_error_path().as_path(),
-        message.as_bytes(),
-    );
+    // The GUI must be able to show this: a recovery error written `0600` by the
+    // root-owned helper is invisible to the desktop process, which is why
+    // failures used to disappear. The message contains no secrets.
+    let _ = paths::ensure_state_dir();
+    let _ =
+        crate::hosts::write_public_file(paths::recovery_error_path().as_path(), message.as_bytes());
 }
 
 pub(crate) fn clear_recovery_error() {
     let _ = fs::remove_file(paths::recovery_error_path());
+}
+
+/// Non-critical focus-page warning (e.g. port 80 is busy). Deliberately kept in
+/// its own file: a failed listener must never hide a hosts-restoration error.
+pub(crate) fn record_focus_page_warning(message: &str) {
+    let _ = paths::ensure_state_dir();
+    let _ = crate::hosts::write_public_file(
+        paths::focus_page_error_path().as_path(),
+        message.as_bytes(),
+    );
+}
+
+pub(crate) fn clear_focus_page_warning() {
+    let _ = fs::remove_file(paths::focus_page_error_path());
+}
+
+/// Last focus-page warning, if the listener could not start.
+pub fn focus_page_error() -> Option<String> {
+    fs::read_to_string(paths::focus_page_error_path())
+        .ok()
+        .map(|raw| raw.trim().to_string())
+        .filter(|message| !message.is_empty())
+}
+
+/// Drop every record of the current session while the caller already holds the
+/// exclusive lock.
+///
+/// Used by repair and backup restoration: an old transaction journal must not be
+/// able to reapply a block that the user has just repaired away.
+pub(crate) fn discard_session_state_locked() -> io::Result<()> {
+    let session = SessionState::read()
+        .map(|state| state.session_id)
+        .unwrap_or_else(|| session_view().session_id);
+    SessionState::remove_atomic()?;
+    clear_transaction_files()?;
+    clear_watcher_markers(&session);
+    remove_published_status()?;
+    clear_recovery_error();
+    clear_focus_page_warning();
+    Ok(())
 }
 
 /// Emergency stop for when the app misbehaves: restore the hosts file first (so
@@ -1182,6 +2035,9 @@ pub enum WatchOutcome {
 pub struct WatcherControl {
     pub stop: Arc<AtomicBool>,
     pub max_runtime: Option<Duration>,
+    /// Whether this watcher should serve the focus page on port 80. Tests turn
+    /// this off so no automated run can bind a real privileged port.
+    pub serve_focus_page: bool,
 }
 
 impl WatcherControl {
@@ -1189,6 +2045,15 @@ impl WatcherControl {
         Self {
             stop: Arc::new(AtomicBool::new(false)),
             max_runtime,
+            serve_focus_page: true,
+        }
+    }
+
+    /// A watcher that restores the block but does not open a listener.
+    pub fn without_focus_page(max_runtime: Option<Duration>) -> Self {
+        Self {
+            serve_focus_page: false,
+            ..Self::new(max_runtime)
         }
     }
 
@@ -1218,12 +2083,23 @@ pub fn wait_unlock_controlled(
         .or_else(|| SessionState::read().map(|s| s.session_id))
         .unwrap_or_default();
 
-    if !my_session.is_empty() {
-        mark_watcher_ready(&my_session);
+    // A live watcher already owns this session: do not start a duplicate.
+    // A readiness record is written only *after* a watcher has entered its
+    // loop, so finding a live one here means another watcher already owns this
+    // session. Two watchers would race on the restore, so the second exits.
+    if !my_session.is_empty()
+        && let Some(existing) = read_watcher_readiness()
+        && existing.session_id == my_session
+        && pid_alive(existing.pid)
+    {
+        return WatchOutcome::Stopped;
     }
 
     let started = Instant::now();
     let mut servers_started = false;
+    // Readiness is only claimed once this process has actually reached the state
+    // it needs, not on start-up.
+    let mut ready_marked = false;
     let server_stop = Arc::new(AtomicBool::new(false));
 
     let outcome = loop {
@@ -1247,21 +2123,44 @@ pub fn wait_unlock_controlled(
             Ok(_guard) => {
                 match SessionState::classify() {
                     SessionRead::Missing => {
-                        // The session was disarmed (or never armed): stop.
-                        finished = true;
+                        if crate::hosts::is_blocked() {
+                            // Never abandon an active hosts block just because its
+                            // metadata vanished. Retry and say so until the user
+                            // repairs or stops it.
+                            record_recovery_error(
+                                "The session metadata is missing while the hosts file is still blocked. Run `blocker repair` (or stop the block) to recover; the watcher is retrying.",
+                            );
+                            retrying = true;
+                        } else {
+                            // Legitimately disarmed: nothing left to lift.
+                            finished = true;
+                        }
                     }
                     SessionRead::Active(state) | SessionRead::Expired(state) => {
                         if !my_session.is_empty() && state.session_id != my_session {
                             // A newer session owns the block now; leave it alone.
                             finished = true;
-                        } else if state.unlock_at <= now_secs() {
-                            match rollback_if_session_matches_inner(&my_session) {
-                                Ok(_) => finished = true,
-                                Err(error) => {
-                                    record_recovery_error(&format!(
-                                        "The block could not be lifted: {error}"
-                                    ));
-                                    retrying = true;
+                        } else {
+                            if !ready_marked {
+                                match mark_watcher_ready(&my_session) {
+                                    Ok(()) => ready_marked = true,
+                                    Err(error) => {
+                                        record_recovery_error(&format!(
+                                            "The watcher could not record its readiness: {error}"
+                                        ));
+                                        retrying = true;
+                                    }
+                                }
+                            }
+                            if state.unlock_at <= now_secs() {
+                                match rollback_if_session_matches_inner(&my_session) {
+                                    Ok(_) => finished = true,
+                                    Err(error) => {
+                                        record_recovery_error(&format!(
+                                            "The block could not be lifted: {error}"
+                                        ));
+                                        retrying = true;
+                                    }
                                 }
                             }
                         }
@@ -1292,7 +2191,7 @@ pub fn wait_unlock_controlled(
             break WatchOutcome::Finished;
         }
 
-        if !servers_started {
+        if !servers_started && control.serve_focus_page {
             crate::server::ensure_certs();
             let stop = server_stop.clone();
             let session = my_session.clone();
@@ -1309,7 +2208,7 @@ pub fn wait_unlock_controlled(
     };
 
     server_stop.store(true, Ordering::SeqCst);
-    clear_watcher_ready(&my_session);
+    let _ = clear_watcher_ready(&my_session);
     outcome
 }
 
@@ -1452,10 +2351,22 @@ mod tests {
             Mode::Whitelist,
             vec!["a.com".to_string()],
         );
-        let snapshot = state.into_snapshot();
-        assert!(snapshot.active);
-        assert_eq!(snapshot.mode, Mode::Whitelist);
-        assert_eq!(snapshot.domains, vec!["a.com".to_string()]);
-        assert!(snapshot.remaining > 0);
+        let published = PublicStatus::from_state(&state, false, true, false);
+        assert_eq!(published.phase(), SessionPhase::Active);
+        assert_eq!(published.mode, Mode::Whitelist);
+        assert_eq!(published.domains, vec!["a.com".to_string()]);
+        assert!(published.ends_at > now_secs());
+        assert!(published.watcher_ready);
+
+        let pending = PublicStatus::from_state(&state, true, false, false);
+        assert_eq!(pending.phase(), SessionPhase::Pending);
+
+        let expired = PublicStatus::from_state(
+            &SessionState::new("old".to_string(), 1, Mode::Blacklist, vec![]),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(expired.phase(), SessionPhase::Expired);
     }
 }
