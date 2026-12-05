@@ -44,15 +44,11 @@ impl Sandbox {
 
         // SAFETY: every test in this binary holds GUARD, so no other thread in
         // this process reads or writes these variables concurrently.
-        // Requires the `test-overrides` feature to be enabled.
-        #[cfg(feature = "test-overrides")]
+        // The library respects these env vars only when built with debug_assertions
+        // and the "test-overrides" feature.
         unsafe {
             std::env::set_var("BLOCKER_HOSTS_PATH", &hosts);
             std::env::set_var("BLOCKER_STATE_DIR", root.join("state"));
-        }
-        #[cfg(not(feature = "test-overrides"))]
-        {
-            eprintln!("WARNING: test-overrides feature not enabled, tests will use real system paths!");
         }
 
         Self {

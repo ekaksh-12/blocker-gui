@@ -107,8 +107,9 @@ pub fn normalize_idn_domain(input: &str) -> Option<String> {
     if normalized.is_ascii() {
         return Some(normalized);
     }
-    // Use idna crate for IDNA2008 conversion
-    idna::domain_to_ascii(&normalized).ok()
+    // Use idna crate for IDNA2008 conversion (idna 1.x uses ToAscii trait)
+    use idna::ToAscii;
+    normalized.to_ascii().ok()
 }
 
 /// Validate a domain for use in blocking/allow lists.
