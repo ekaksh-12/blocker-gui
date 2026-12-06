@@ -781,6 +781,27 @@ fn load_journal() -> io::Result<Option<TransactionJournal>> {
     Ok(Some(journal))
 }
 
+#[cfg(feature = "test-overrides")]
+pub fn load_journal_for_tests() -> io::Result<Option<String>> {
+    // Returns the next_state session ID if a journal exists.
+    let raw = match fs::read_to_string(paths::transaction_path()) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupted transaction journal: {error}"),
+        )
+    })?;
+    let session_id = value
+        .get("next_state")
+        .and_then(|ns| ns.get("session_id"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    Ok(session_id)
+}
 fn update_journal_stage(stage: TxStage) -> io::Result<()> {
     let Some(mut journal) = load_journal()? else {
         return Err(io::Error::new(
@@ -1033,10 +1054,32 @@ fn abort_transaction_locked() -> io::Result<Option<String>> {
 
     let restored_previous = match &journal.previous_state {
         Some(previous) => {
-            publish_status_best_effort(previous, false, watcher_is_ready(previous.id()), false);
-            if previous.unlock_at > now_secs() {
+            let now = now_secs();
+            if previous.unlock_at > now {
+                // Previous session is still active: publish it and indicate
+                // that its watcher should be running.
+                publish_status_best_effort(previous, false, watcher_is_ready(previous.id()), false);
                 Some(previous.session_id.clone())
             } else {
+                // Previous session has expired during replacement. We have
+                // already restored its hosts file (which removes the failed
+                // session's entries), but that backup may still contain the
+                // expired session's managed section. Strip it now so the
+                // hosts file is completely clean, then remove the expired
+                // session's state and publish no active status.
+                if let Err(error) = crate::hosts::strip_managed_section() {
+                    record_recovery_error(&format!(
+                        "Previous session expired during rollback; its managed section could not be stripped: {error}"
+                    ));
+                }
+                if let Err(error) = SessionState::remove_atomic() {
+                    record_recovery_error(&format!(
+                        "Could not remove expired session state: {error}"
+                    ));
+                }
+                if let Err(error) = remove_published_status() {
+                    record_recovery_error(&format!("Could not remove stale status: {error}"));
+                }
                 None
             }
         }
@@ -1215,6 +1258,107 @@ pub fn rollback_transaction_for_session_detailed(session: &str) -> io::Result<Ro
 /// [`rollback_transaction_for_session_detailed`].
 pub fn rollback_transaction_for_session(session: &str) -> io::Result<bool> {
     Ok(rollback_transaction_for_session_detailed(session)?.rolled_back)
+}
+
+/// Roll back a failed replacement and restore the previous session's ability to
+/// expire automatically, including restarting its watcher if needed.
+///
+/// This is the shared watcher-aware rollback logic used by both the CLI and the
+/// desktop helper. It ensures that:
+/// - The previous session's hosts entries are restored.
+/// - Its metadata, deadline, and configuration are restored.
+/// - If the previous session is still active, its watcher is confirmed operational
+///   or restarted.
+/// - If the previous session has expired during replacement, its managed hosts
+///   entries are safely removed while preserving unrelated entries.
+/// - Watcher restart failures are reported explicitly.
+/// - Recovery information is preserved when restarting fails.
+/// - A newer unrelated session is never affected.
+pub fn rollback_and_restore_watcher(session: &str) -> io::Result<RollbackOutcome> {
+    let outcome = rollback_transaction_for_session_detailed(session)?;
+    if !outcome.rolled_back {
+        return Ok(outcome);
+    }
+    let Some(ref previous_session) = outcome.previous_session else {
+        // No previous session to restore (either there wasn't one, or it had
+        // already expired and was cleaned up by abort_transaction_locked).
+        return Ok(outcome);
+    };
+
+    // The previous session was restored. Check if its watcher is still running.
+    if watcher_is_ready(previous_session) {
+        // Watcher is already running and healthy.
+        return Ok(outcome);
+    }
+
+    // Watcher is missing. Try to restart it for the restored session.
+    match spawn_watcher(previous_session) {
+        Ok(()) => {
+            // Wait for the watcher to confirm readiness.
+            if wait_for_watcher_ready(previous_session, Duration::from_secs(10)) {
+                // Watcher restarted successfully. Finalize the transaction to
+                // clear the journal and publish the restored session.
+                let _ = finalize_transaction(previous_session);
+            } else {
+                // Watcher didn't become ready in time. Record recovery error.
+                record_recovery_error(&format!(
+                    "Restored session {previous_session} but its watcher did not confirm readiness."
+                ));
+            }
+        }
+        Err(error) => {
+            // Failed to spawn watcher. Record recovery error but keep the
+            // restored session state so manual recovery is possible.
+            record_recovery_error(&format!(
+                "Restored session {previous_session} but could not restart its watcher: {error}"
+            ));
+        }
+    }
+    Ok(outcome)
+}
+
+/// Test-only variant of `rollback_and_restore_watcher` that starts the restored
+/// watcher using `wait_unlock_controlled` directly in a background thread,
+/// avoiding the need to spawn the CLI binary (which doesn't exist in the test
+/// context).
+#[cfg(all(debug_assertions, feature = "test-overrides"))]
+pub fn rollback_and_restore_watcher_for_tests(
+    session: &str,
+    control: WatcherControl,
+) -> io::Result<RollbackOutcome> {
+    let outcome = rollback_transaction_for_session_detailed(session)?;
+    if !outcome.rolled_back {
+        return Ok(outcome);
+    }
+    let Some(ref previous_session) = outcome.previous_session else {
+        return Ok(outcome);
+    };
+
+    // The previous session was restored. Check if its watcher is still running.
+    if watcher_is_ready(previous_session) {
+        return Ok(outcome);
+    }
+
+    // Watcher is missing. Try to restart it using wait_unlock_controlled directly.
+    let handle = spawn_watcher_for_tests(previous_session.to_string(), control);
+
+    // Wait for the watcher to confirm readiness.
+    if wait_for_watcher_ready(previous_session, Duration::from_secs(10)) {
+        // Watcher restarted successfully. Finalize the transaction to
+        // clear the journal and publish the restored session.
+        let _ = finalize_transaction(previous_session);
+    } else {
+        // Watcher didn't become ready in time. Record recovery error.
+        record_recovery_error(&format!(
+            "Restored session {previous_session} but its watcher did not confirm readiness."
+        ));
+    }
+
+    // Detach the restored watcher: it runs until the restored session expires.
+    // Joining here would block past the session deadline and remove the
+    // readiness marker this helper has just confirmed.
+    drop(handle);
+    Ok(outcome)
 }
 
 /// Readiness record written by a watcher once it has proved it can reach the
@@ -1568,6 +1712,14 @@ fn arm_block_outcome(
     if std::env::var_os("BLOCKER_FAIL_BEFORE_WATCHER").is_some() {
         let _ = abort_transaction_locked();
         return Err(io::Error::other("injected watcher-startup failure"));
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-overrides"))]
+    if std::env::var_os("BLOCKER_FAIL_WATCHER_SPAWN").is_some() {
+        // This fault injection leaves the transaction journal intact so that
+        // the previous watcher can observe the new session ID and terminate.
+        // It does NOT call abort_transaction_locked.
+        return Err(io::Error::other("injected watcher-spawn failure"));
     }
 
     clear_recovery_error();
@@ -1961,22 +2113,34 @@ pub fn spawn_watcher(session_id: &str) -> io::Result<()> {
     spawn_detached(&current_exe(), &["wait-unlock", session_id])
 }
 
+/// Test-only: start a watcher by calling `wait_unlock_controlled` directly in a
+/// background thread. This avoids spawning the CLI binary which doesn't exist in
+/// the test context.
+#[cfg(all(debug_assertions, feature = "test-overrides"))]
+pub fn spawn_watcher_for_tests(
+    session_id: String,
+    control: WatcherControl,
+) -> std::thread::JoinHandle<WatchOutcome> {
+    std::thread::spawn(move || wait_unlock_controlled(Some(session_id), control))
+}
+
 /// Start a watcher, confirm it reached its polling loop, and commit. A failed
-/// watcher restores the previous session (when there was one).
+/// watcher restores the previous session (when there was one), including
+/// restarting its watcher so the restored session can still expire automatically.
 fn start_and_confirm_watcher(session: &str) -> io::Result<()> {
     if let Err(error) = spawn_watcher(session) {
-        let _ = rollback_transaction_for_session(session);
+        let _ = rollback_and_restore_watcher(session);
         return Err(error);
     }
     if !wait_for_watcher_ready(session, Duration::from_secs(10)) {
-        let _ = rollback_transaction_for_session(session);
+        let _ = rollback_and_restore_watcher(session);
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "The unlock watcher did not start; the previous session was restored.",
         ));
     }
     if !finalize_transaction(session)? {
-        let _ = rollback_transaction_for_session(session);
+        let _ = rollback_and_restore_watcher(session);
         return Err(io::Error::other(
             "The block transaction could not be committed; the previous session was restored.",
         ));

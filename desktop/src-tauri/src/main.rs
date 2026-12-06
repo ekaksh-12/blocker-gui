@@ -830,24 +830,12 @@ fn spawn_watcher_process(session: &str) -> Result<(), String> {
 /// Roll back a failed replacement and restore the previous session's ability to
 /// expire automatically.
 ///
-/// Restoring only the metadata is not enough: the previous watcher exits as
-/// soon as it observes the replacement's session id, so a rollback must start a
-/// new watcher for the restored session and wait until it proves readiness.
+/// This delegates to the shared watcher-aware rollback in the core library,
+/// which handles watcher restart, expired-session cleanup, and recovery-error
+/// reporting consistently across CLI and desktop.
 fn rollback_and_restore(session: &str) {
-    match blocker::rollback_transaction_for_session_detailed(session) {
-        Ok(outcome) => {
-            if let Some(previous) = outcome.previous_session
-                && !blocker::watcher_is_ready(&previous)
-            {
-                if let Err(error) = spawn_watcher_process(&previous) {
-                    eprintln!("The previous block was restored but its watcher could not be restarted: {error}");
-                    return;
-                }
-                if !blocker::wait_for_watcher_ready(&previous, Duration::from_secs(10)) {
-                    eprintln!("The previous block was restored but its watcher did not confirm readiness.");
-                }
-            }
-        }
+    match blocker::rollback_and_restore_watcher(session) {
+        Ok(_) => {}
         Err(error) => eprintln!("Could not roll back the block: {error}"),
     }
 }

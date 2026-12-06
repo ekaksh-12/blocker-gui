@@ -13,7 +13,7 @@ pub use blocker::{
     disarm_block, duration_seconds, existing_block_satisfies, finalize_transaction,
     focus_page_error, kill_all, load_mode, migrate_legacy_state, now_secs, passphrase_len,
     passphrase_required, pending_block, reconcile_startup, recovery_error, remaining_seconds,
-    rollback_if_session_matches, rollback_transaction_for_session,
+    rollback_and_restore_watcher, rollback_if_session_matches, rollback_transaction_for_session,
     rollback_transaction_for_session_detailed, save_mode, save_passphrase_len,
     save_passphrase_required, session_armed_at, session_domains, session_mode, session_snapshot,
     session_view, set_block, set_unblock, spawn_detached, spawn_watcher, wait_for_watcher_ready,
@@ -22,11 +22,17 @@ pub use blocker::{
 // Test-support commit path; production callers must confirm a real watcher.
 #[cfg(feature = "test-overrides")]
 pub use blocker::{arm_block, mark_watcher_ready_for_tests};
+// Test support that must never be reachable from a production build.
+#[cfg(all(debug_assertions, feature = "test-overrides"))]
+pub use blocker::{
+    load_journal_for_tests, rollback_and_restore_watcher_for_tests, spawn_watcher_for_tests,
+};
 pub use hosts::{
     Mode, RepairOptions, add_domain, apply, canonicalize_domains, clean_block, hosts_fingerprint,
     is_blocked, latest_repair_backup, list_domains, load_domains, normalize_domain,
     normalize_idn_domain, preview_repair, preview_repair_with_fingerprint, remove_domain,
     render_blacklist_with_base, render_whitelist_with_base, repair_block,
-    repair_block_if_unchanged, restore_repair_backup, save_domains, strip_block, validate_domain,
+    repair_block_if_unchanged, restore_repair_backup, save_domains, strip_block,
+    strip_managed_section, validate_domain,
 };
 pub use lock::ExclusiveLock;

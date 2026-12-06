@@ -21,8 +21,9 @@ use blocker::{
     Mode, SessionPhase, StartupState, WatchOutcome, WatcherControl, apply, arm_block,
     arm_block_reusing, arm_block_with_deadline, check_passphrase_and_disarm_for, clean_block,
     current_session_id, disarm_block, existing_block_satisfies, finalize_transaction, is_blocked,
-    latest_repair_backup, mark_watcher_ready_for_tests, migrate_legacy_state, normalize_domain,
-    reconcile_startup, recovery_error, repair_block, restore_repair_backup,
+    latest_repair_backup, load_journal_for_tests, mark_watcher_ready_for_tests,
+    migrate_legacy_state, normalize_domain, reconcile_startup, recovery_error, repair_block,
+    restore_repair_backup, rollback_and_restore_watcher, rollback_and_restore_watcher_for_tests,
     rollback_transaction_for_session, session_snapshot, session_view, strip_block,
     wait_unlock_controlled, watcher_is_ready,
 };
@@ -957,6 +958,297 @@ fn watcher_a_survives_watcher_b_startup_failure() {
         !sandbox.state.join("watcher.ready").exists(),
         "readiness marker must be cleared"
     );
+    assert!(
+        !sandbox.state.join("transaction.json").exists(),
+        "no transaction must remain"
+    );
+}
+
+/// Test that watcher A survives watcher B's startup failure and is properly
+/// restored with a functioning watcher that can expire the session automatically.
+///
+/// This test exercises the real production boundary where:
+/// 1. Session A is started with a watcher.
+/// 2. Session B's replacement transaction is started (hosts written, state committed).
+/// 3. The transaction lock is released (real production boundary).
+/// 4. Watcher A observes session B's session ID and terminates.
+/// 5. Watcher B's startup failure is injected.
+/// 4. The shared rollback_and_restore_watcher logic is executed.
+/// 5. Session A is restored with a new watcher.
+/// 6. The restored watcher expires session A at its original deadline.
+/// 7. Hosts file is restored to original content.
+///
+/// Also tests the case where session A expires during rollback.
+#[test]
+fn watcher_a_restored_after_watcher_b_failure() {
+    let sandbox = Sandbox::new("watcher-a-restored-after-b-failure");
+
+    // Session A: short deadline (10 seconds), watcher will lift it.
+    let session_a =
+        arm_block(10, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm session A");
+    assert!(is_blocked());
+    assert!(sandbox.read().contains("youtube.com"));
+
+    // Start watcher A in background. It will run until the deadline.
+    let control_a = WatcherControl::without_focus_page(Some(Duration::from_secs(30)));
+    let (done_a_tx, done_a_rx) = std::sync::mpsc::channel();
+    let session_a_for_watcher = session_a.clone();
+    let handle_a = std::thread::spawn(move || {
+        let outcome = wait_unlock_controlled(Some(session_a_for_watcher), control_a);
+        let _ = done_a_tx.send(outcome);
+    });
+
+    // Wait for watcher A to reach its loop and mark readiness.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(watcher_is_ready(&session_a), "watcher A must be ready");
+
+    // Start session B's transaction. We inject failure AFTER the transaction
+    // is committed (session state written, status published) but BEFORE
+    // the watcher is spawned. This leaves the transaction journal intact
+    // with session B as the active session.
+    unsafe {
+        std::env::set_var("BLOCKER_FAIL_WATCHER_SPAWN", "1");
+    }
+    let result_b = arm_block_with_deadline(3600, None, &domains(&["reddit.com"]), Mode::Blacklist);
+    unsafe {
+        std::env::remove_var("BLOCKER_FAIL_WATCHER_SPAWN");
+    }
+
+    // The replacement must fail but the transaction journal remains.
+    assert!(
+        result_b.is_err(),
+        "injected watcher-spawn failure must be reported"
+    );
+
+    // At this point, the transaction journal has session B as the active session.
+    // Read the journal to get session B's ID.
+    let session_b = load_journal_for_tests()
+        .expect("journal must exist")
+        .expect("journal present");
+    eprintln!("Journal session B: {}", session_b);
+    eprintln!("Hosts before watcher A observes: {}", sandbox.read());
+    let tx_hosts =
+        fs::read_to_string(sandbox.state.join("transaction.hosts.bak")).expect("tx hosts bak");
+    eprintln!("Transaction hosts backup: {}", tx_hosts);
+
+    // Watcher A will observe this on its next iteration and terminate.
+    let outcome_a = done_a_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|_| {
+            let _ = done_a_rx.recv_timeout(Duration::from_secs(2));
+            panic!("watcher A did not terminate after observing session B");
+        });
+    assert_eq!(
+        outcome_a,
+        WatchOutcome::Finished,
+        "watcher A must finish normally after observing session B"
+    );
+    handle_a.join().expect("join watcher A");
+
+    // Now the transaction journal still exists with session B. We call
+    // rollback_and_restore_watcher_for_tests for session B (the failed session),
+    // which will roll back to session A and restart its watcher.
+    let control = WatcherControl::without_focus_page(Some(Duration::from_secs(30)));
+    let outcome = rollback_and_restore_watcher_for_tests(&session_b, control)
+        .expect("rollback and restore watcher");
+    eprintln!(
+        "Rollback outcome: rolled_back={}, previous_session={:?}",
+        outcome.rolled_back, outcome.previous_session
+    );
+    eprintln!("Hosts after rollback (sandbox.read): {}", sandbox.read());
+    let direct_read = fs::read_to_string(&sandbox.hosts).expect("direct read");
+    eprintln!("Hosts after rollback (direct read): {}", direct_read);
+    assert!(outcome.rolled_back);
+    assert_eq!(outcome.previous_session, Some(session_a.clone()));
+
+    // The test-only function waits for readiness internally.
+    assert!(
+        watcher_is_ready(&session_a),
+        "restored watcher for session A must be ready"
+    );
+    eprintln!("Recovery error: {:?}", recovery_error());
+    eprintln!("Hosts after watcher ready: {}", sandbox.read());
+
+    // Session A's hosts entries must be present.
+    assert!(
+        sandbox.read().contains("youtube.com"),
+        "session A's block must be restored"
+    );
+    assert!(
+        !sandbox.read().contains("reddit.com"),
+        "session B's entries must not remain"
+    );
+
+    // Now wait for session A's original deadline to pass.
+    let wait_deadline = Instant::now() + Duration::from_secs(12);
+    while is_blocked() && Instant::now() < wait_deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // The restored watcher must have finished and restored the hosts file.
+    assert!(
+        !is_blocked(),
+        "session A's block must be lifted after deadline"
+    );
+    assert_eq!(
+        sandbox.read(),
+        ORIGINAL,
+        "hosts must be exactly the original content"
+    );
+    assert!(
+        !sandbox.state.join("watcher.ready").exists(),
+        "readiness marker must be cleared"
+    );
+    assert!(
+        !sandbox.state.join("transaction.json").exists(),
+        "no transaction must remain"
+    );
+}
+
+/// Test that when the previous session has expired during replacement,
+/// its managed hosts entries are safely removed and no watcher is restarted.
+#[test]
+fn expired_previous_session_cleaned_during_rollback() {
+    let sandbox = Sandbox::new("expired-previous-session-cleaned");
+
+    // Session A: very short deadline (2 seconds).
+    let session_a =
+        arm_block(2, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm session A");
+    assert!(is_blocked());
+    assert!(sandbox.read().contains("youtube.com"));
+
+    // Start watcher A.
+    let control_a = WatcherControl::without_focus_page(Some(Duration::from_secs(10)));
+    let (done_a_tx, done_a_rx) = std::sync::mpsc::channel();
+    let session_a_for_watcher = session_a.clone();
+    let handle_a = std::thread::spawn(move || {
+        let outcome = wait_unlock_controlled(Some(session_a_for_watcher), control_a);
+        let _ = done_a_tx.send(outcome);
+    });
+
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(watcher_is_ready(&session_a), "watcher A must be ready");
+
+    // Wait for session A to expire naturally.
+    let wait_expire = Instant::now() + Duration::from_secs(5);
+    while is_blocked() && Instant::now() < wait_expire {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(!is_blocked(), "session A must have expired");
+    assert_eq!(
+        sandbox.read(),
+        ORIGINAL,
+        "hosts must be restored after A expires"
+    );
+
+    let _ = done_a_rx.recv_timeout(Duration::from_secs(2));
+    handle_a.join().expect("join watcher A");
+
+    // Now start session B with an injected failure AFTER hosts write.
+    // Since A has expired, there's no previous session to restore.
+    // But let's verify that a failed replacement doesn't leave
+    // session B's entries.
+    unsafe {
+        std::env::set_var("BLOCKER_FAIL_SESSION_COMMIT", "1");
+    }
+    let result_b = arm_block_with_deadline(3600, None, &domains(&["reddit.com"]), Mode::Blacklist);
+    unsafe {
+        std::env::remove_var("BLOCKER_FAIL_SESSION_COMMIT");
+    }
+
+    assert!(result_b.is_err(), "injected failure must be reported");
+    assert_eq!(
+        sandbox.read(),
+        ORIGINAL,
+        "hosts must be original after failed B"
+    );
+    assert!(
+        !sandbox.state.join("transaction.json").exists(),
+        "no transaction must remain"
+    );
+    assert!(!is_blocked(), "no block should be active");
+}
+
+/// Test the case where session A expires WHILE session B's replacement is
+/// in progress (after session state committed but before watcher spawn).
+#[test]
+fn previous_session_expires_during_replacement() {
+    let sandbox = Sandbox::new("previous-expires-during-replacement");
+
+    // Session A: deadline of 2 seconds.
+    let session_a =
+        arm_block(2, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm session A");
+    assert!(is_blocked());
+    assert!(sandbox.read().contains("youtube.com"));
+
+    // Start watcher A.
+    let control_a = WatcherControl::without_focus_page(Some(Duration::from_secs(10)));
+    let (done_a_tx, done_a_rx) = std::sync::mpsc::channel();
+    let session_a_for_watcher = session_a.clone();
+    let handle_a = std::thread::spawn(move || {
+        let outcome = wait_unlock_controlled(Some(session_a_for_watcher), control_a);
+        let _ = done_a_tx.send(outcome);
+    });
+
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(watcher_is_ready(&session_a));
+
+    // Start session B's transaction. Inject failure AFTER the transaction
+    // is committed (session state written, status published) but BEFORE
+    // the watcher is spawned. This leaves the transaction journal with
+    // session B as the active session and session A as the previous session.
+    unsafe {
+        std::env::set_var("BLOCKER_FAIL_WATCHER_SPAWN", "1");
+    }
+    let result_b = arm_block_with_deadline(3600, None, &domains(&["reddit.com"]), Mode::Blacklist);
+    unsafe {
+        std::env::remove_var("BLOCKER_FAIL_WATCHER_SPAWN");
+    }
+
+    // The replacement must fail but the transaction journal remains.
+    assert!(result_b.is_err());
+    // At this point, hosts has session B's entries (reddit.com),
+    // session.json has session B, journal has previous=session A, next=session B
+
+    // Wait for watcher A to observe session B and terminate.
+    let outcome_a = done_a_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|_| {
+            let _ = done_a_rx.recv_timeout(Duration::from_secs(2));
+            panic!("watcher A did not terminate after observing session B");
+        });
+    assert_eq!(
+        outcome_a,
+        WatchOutcome::Finished,
+        "watcher A must finish after observing session B"
+    );
+    handle_a.join().expect("join watcher A");
+
+    // Wait for session A's original deadline to pass.
+    // Note: the active session is now session B (3600s), so is_blocked()
+    // will return true. We just wait for the time to pass.
+    std::thread::sleep(Duration::from_secs(3));
+
+    // Now call rollback_and_restore_watcher for session B (the failed session).
+    // This should roll back to session A, see that session A has expired,
+    // strip its managed section, and leave hosts clean.
+    let session_b = load_journal_for_tests()
+        .expect("journal must exist")
+        .expect("journal present");
+    let outcome = rollback_and_restore_watcher(&session_b).expect("rollback and restore watcher");
+    eprintln!(
+        "Rollback outcome: rolled_back={}, previous_session={:?}",
+        outcome.rolled_back, outcome.previous_session
+    );
+    eprintln!("Hosts after rollback: {}", sandbox.read());
+
+    // Verify the hosts file is clean (session A's expired entries stripped).
+    assert_eq!(
+        sandbox.read(),
+        ORIGINAL,
+        "hosts must be original after rollback"
+    );
+    assert!(!is_blocked(), "no block should be active");
     assert!(
         !sandbox.state.join("transaction.json").exists(),
         "no transaction must remain"

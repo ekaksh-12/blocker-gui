@@ -475,6 +475,23 @@ pub fn strip_block(content: &str) -> io::Result<String> {
     Ok(parse_managed(content)?.base)
 }
 
+/// Remove the Blocker managed section from the hosts file if present.
+///
+/// This is used when rolling back an expired session: the transaction backup
+/// may contain the expired session's managed section, which should be stripped
+/// to leave a completely clean hosts file.
+///
+/// Uses the lenient parser so that unrelated lines and their line endings are
+/// preserved. If the file cannot be read or written, an error is returned.
+pub fn strip_managed_section() -> io::Result<()> {
+    let content = fs::read_to_string(paths::hosts_path())?;
+    let stripped = strip_block_lenient(&content);
+    if stripped == content {
+        return Ok(());
+    }
+    crate::hosts::write_public_file(&paths::hosts_path(), stripped.as_bytes())
+}
+
 /// Deliberate, lossy recovery used only by `blocker repair`. It removes every
 /// marker-delimited region and preserves unrelated lines and their endings.
 ///
@@ -827,7 +844,8 @@ pub(crate) fn restore_hosts_content(content: &str) -> io::Result<()> {
         ));
     }
     let meta = fs::metadata(&target)?;
-    atomic_replace(&target, content, &meta)
+    atomic_replace(&target, content, &meta)?;
+    Ok(())
 }
 
 /// Repair options for safe recovery.
