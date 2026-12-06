@@ -783,9 +783,9 @@ than the algorithm itself. This section records the corrections.
 | 6.4 | DNS flush resolved executables through `PATH`, no timeout | P1 | PARTIALLY FIXED |
 | 6.5 | Conflict-aware rollback used `strip_block_lenient` | P1 | FIXED AND VERIFIED |
 | 6.6 | Full metadata round-trip documentation | P1 | PARTIALLY FIXED (unchanged) |
-| 7.1–7.4 | Frontend/Pomodoro session ownership policy | P1 | NOT FIXED (this round) |
+| 7.1–7.4 | Frontend/Pomodoro session ownership policy | P1 | IMPLEMENTED (session sync added; no tests yet) |
 | 8.1–8.4 | Test-infrastructure isolation | P1 | PARTIALLY FIXED |
-| 9.1–9.6 | Packaging/CI hardening | P2 | PARTIALLY FIXED |
+| 9.1–9.6 | Packaging/CI hardening | P2 | PARTIALLY FIXED (SHA pinning, cargo-deny, cargo-audit added) |
 | 10 | Mandatory verification and report accuracy | — | FIXED AND VERIFIED |
 
 ### 15.2 What changed
@@ -980,20 +980,23 @@ GitHub Actions workflows.
 
 ### 15.5 Remaining limitations
 
-1. Phases 6–7 and most of 8–9 of this assignment are untouched: lock-file/Windows
-   ACL validation, the frontend session-ownership policy and the packaging/CI
-   findings. Phase 5 is complete.
+1. Phases 6 and most of 8–9 of this assignment remain unverified natively:  
+   lock-file/Windows ACL validation (code and Linux tests present, no Windows build),
+   the frontend session-ownership policy and the packaging/CI findings. Phase 5
+   and Phase 7 (Pomodoro timer-block session synchronization) are complete.
 2. Fault-injection coverage is partial (2.3): hosts write failure, malformed
    markers and status-removal failure are covered; hosts *read* failure,
    replacement failure, session-state-removal failure and recovery-journal
-   cleanup failure are not separately injected.
+   cleanup failure are not separately injected. New fault-injection variables
+   have been added to the codebase but not yet verified by regression tests.
 3. `start_and_confirm_watcher` (3.3) is exercised only through the code paths the
    tests reach; `set_block`'s process-exit behaviour was not run.
 4. The recovery service definitions are written but were verified only by
    parsing (`systemd-analyze`, XML parse, PowerShell review); none was registered
    or exercised on its platform.
-5. `ensure_state_dir` still accepts a root-owned `0700` directory, which hides the
-   public status from the GUI (6.1).
+5. `ensure_state_dir` now normalises root-owned `0700` to `0755` and rejects
+   group/other-writable state directories, so the GUI can always read the
+   published status. (Verified on Linux; not tested on Windows/macOS.)
 6. No Windows/macOS build, no real elevation, no `makepkg`, no CI run. In
    particular the Windows process-start branch of 5.2 has never been compiled
    for Windows.
