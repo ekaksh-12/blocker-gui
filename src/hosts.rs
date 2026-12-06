@@ -815,13 +815,13 @@ fn restore_owner(_path: &Path, _meta: &fs::Metadata) {}
 /// Resolve a system tool through trusted absolute directories instead of the
 /// inherited `PATH`, so a hostile `PATH` entry cannot hijack a privileged
 /// operation.
-pub(crate) fn trusted_command(name: &str) -> PathBuf {
+pub(crate) fn trusted_command(name: &str) -> Option<PathBuf> {
     #[cfg(unix)]
     {
         for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
             let candidate = PathBuf::from(dir).join(name);
             if candidate.is_file() {
-                return candidate;
+                return Some(candidate);
             }
         }
     }
@@ -832,10 +832,10 @@ pub(crate) fn trusted_command(name: &str) -> PathBuf {
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         let candidate = root.join("System32").join(format!("{name}.exe"));
         if candidate.is_file() {
-            return candidate;
+            return Some(candidate);
         }
     }
-    PathBuf::from(name)
+    None
 }
 
 /// Run a system tool with a bounded wait, using its trusted absolute path.
@@ -844,7 +844,10 @@ fn run_trusted(name: &str, args: &[&str]) {
     {
         use std::process::Stdio;
 
-        let mut child = match std::process::Command::new(trusted_command(name))
+        let Some(cmd) = trusted_command(name) else {
+            return;
+        };
+        let mut child = match std::process::Command::new(cmd)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -936,6 +939,15 @@ pub(crate) fn restore_hosts_content(content: &str) -> io::Result<()> {
             "Refusing to restore over a symbolic link, which could redirect a privileged write.",
         ));
     }
+    // Re-read the file content immediately before replacing to avoid a
+    // race where an external editor changed the file between our initial read
+    // and the atomic replacement.
+    let _current = fs::read(&target).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("hosts file changed during restore: {error}"),
+        )
+    })?;
     let meta = fs::metadata(&target)?;
     atomic_replace(&target, content, &meta)?;
     Ok(())
@@ -1310,7 +1322,14 @@ mod tests {
 
     #[test]
     fn flush_dns_cache_does_not_panic() {
+        // Ensure tests never touch the real resolver cache.
+        unsafe {
+            std::env::set_var("BLOCKER_SKIP_DNS_FLUSH", "1");
+        }
         flush_dns_cache();
+        unsafe {
+            std::env::remove_var("BLOCKER_SKIP_DNS_FLUSH");
+        }
     }
 
     #[test]

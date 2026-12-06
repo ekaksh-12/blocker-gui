@@ -959,6 +959,38 @@ fn failed_state_deletion_is_reported() {
     );
 }
 
+/// A genuine state-deletion failure must propagate an error, not report success.
+#[cfg(all(debug_assertions, feature = "test-overrides"))]
+#[test]
+fn failed_state_removal_propagates_error() {
+    let sandbox = Sandbox::new("remove-failure");
+    arm_block(600, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm");
+
+    // Inject a failure at the actual session-state removal boundary.
+    // ensure_state_dir() will normalise the mode to 0o755, but the removal
+    // itself must still fail and be reported as an error.
+    unsafe {
+        std::env::set_var("BLOCKER_FAIL_SESSION_REMOVE", "1");
+    }
+    let result = disarm_block();
+    unsafe {
+        std::env::remove_var("BLOCKER_FAIL_SESSION_REMOVE");
+    }
+
+    // The removal failure must propagate: disarm_block must return an error,
+    // not swallow the failure.
+    assert!(
+        result.is_err(),
+        "session-state removal failure must be reported, not swallowed"
+    );
+    // The session.json must still exist because the removal failed,
+    // preserving recovery information for subsequent recovery attempts.
+    assert!(
+        sandbox.state.join("session.json").exists(),
+        "session.json must persist when removal fails, enabling recovery"
+    );
+}
+
 /// A failed replacement must not overwrite an unrelated edit made while the
 /// transaction was in flight, and must keep a copy of the conflicting file.
 #[test]

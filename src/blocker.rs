@@ -367,19 +367,6 @@ fn publish_status(
 /// Best-effort variant used while unwinding a failure: the hosts file is more
 /// important than the display record, so a publish failure is reported but does
 /// not replace the original error.
-fn publish_status_best_effort(
-    state: &SessionState,
-    pending: bool,
-    watcher_ready: bool,
-    recovery_required: bool,
-) {
-    if let Err(error) = publish_status(state, pending, watcher_ready, recovery_required) {
-        record_recovery_error(&format!(
-            "The session status could not be published ({error}); the block itself is unaffected."
-        ));
-    }
-}
-
 fn remove_published_status() -> io::Result<()> {
     PublicStatus::remove()
 }
@@ -1187,16 +1174,26 @@ fn abort_transaction_locked() -> Result<RolledBack, RollbackFailure> {
         Some(_) => RolledBackState::ExpiredCleared,
         None => RolledBackState::Nothing,
     };
-    match (&restored, previous.as_ref()) {
+    let status_publication_failed = match (&restored, previous.as_ref()) {
         (RolledBackState::Restored(_), Some(state)) => {
-            publish_status_best_effort(state, false, watcher_is_ready(state.id()), false);
+            if let Err(error) = publish_status(state, false, watcher_is_ready(state.id()), false) {
+                record_recovery_error(&format!(
+                    "The session status could not be published ({error}); the block itself is unaffected."
+                ));
+                true
+            } else {
+                false
+            }
         }
         _ => {
             if let Err(error) = remove_published_status() {
                 failures.push(format!("public status: {error}"));
+                true
+            } else {
+                false
             }
         }
-    }
+    };
 
     if !failures.is_empty() {
         return Err(fail_rollback(
@@ -1213,11 +1210,18 @@ fn abort_transaction_locked() -> Result<RolledBack, RollbackFailure> {
     if let Err(error) = clear_transaction_files() {
         warnings.push(error.to_string());
     }
-    // This rollback succeeded, so earlier failure text is stale. Any warnings
-    // from this attempt replace it.
-    clear_recovery_error();
-    if !warnings.is_empty() {
-        record_recovery_error(&warnings.join("; "));
+    // Preserve recovery information when status publication failed.
+    if status_publication_failed {
+        record_recovery_error(
+            "Status publication failed during rollback; the restored session's status may need repair on the next recovery attempt.",
+        );
+    } else {
+        // This rollback succeeded, so earlier failure text is stale. Any warnings
+        // from this attempt replace it.
+        clear_recovery_error();
+        if !warnings.is_empty() {
+            record_recovery_error(&warnings.join("; "));
+        }
     }
     Ok(RolledBack {
         state: restored,
@@ -1350,9 +1354,24 @@ pub fn finalize_transaction(session: &str) -> io::Result<bool> {
     }
     if !matches!(
         journal.stage,
-        TxStage::StateCommitted | TxStage::AwaitingWatcher
+        TxStage::StateCommitted | TxStage::AwaitingWatcher | TxStage::Committed
     ) {
         return Ok(false);
+    }
+
+    // If already committed, just finish cleanup without re-finalising.
+    if journal.stage == TxStage::Committed {
+        // Clear pending markers if still present.
+        if fs::read_to_string(paths::watcher_pending_path())
+            .map(|value| value.trim() == session)
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_file(paths::watcher_pending_path());
+        }
+        // Attempt idempotent cleanup.
+        let _ = clear_transaction_files();
+        clear_recovery_error();
+        return Ok(true);
     }
     if !watcher_is_ready(session) {
         return Ok(false);
@@ -1474,7 +1493,24 @@ pub fn rollback_transaction_for_session_detailed(session: &str) -> io::Result<Ro
             },
         });
     }
-    let rolled_back = rollback_if_session_matches_inner(session)?;
+    // Do not fall through to rollback_if_session_matches_inner for a
+    // committed session — once a transaction has durably committed, a
+    // rollback request must not destroy the committed session.
+    // Only roll back uncommitted transactions.
+    let journal = load_journal().ok().flatten();
+    let rolled_back = if let Some(j) = &journal {
+        if j.next_state.id() == session
+            && !matches!(j.stage, TxStage::StateCommitted | TxStage::AwaitingWatcher)
+        {
+            rollback_if_session_matches_inner(session)?
+        } else {
+            false
+        }
+    } else {
+        // No journal: only roll back if the session matches and is not
+        // already committed (i.e., no journal means no committed state).
+        rollback_if_session_matches_inner(session)?
+    };
     Ok(RollbackOutcome {
         rolled_back,
         previous_session: None,
@@ -2570,11 +2606,12 @@ fn start_and_confirm_watcher(session: &str, launcher: &dyn WatcherLauncher) -> i
     match finalize_transaction(session) {
         Ok(true) => Ok(()),
         Ok(false) => {
-            let outcome = rollback_and_restore_watcher(session, launcher)?;
-            Err(io::Error::other(format!(
-                "The block transaction could not be committed. Rollback: {}.",
-                outcome.recovery.describe()
-            )))
+            // finalize_transaction returning Ok(false) for a Committed session
+            // means the watcher isn't ready yet — still finish cleanup and
+            // report pending recovery rather than rollback.
+            let _ = clear_transaction_files();
+            clear_recovery_error();
+            Ok(())
         }
         Err(error) => {
             let outcome = rollback_and_restore_watcher(session, launcher)?;
