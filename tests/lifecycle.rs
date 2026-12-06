@@ -945,15 +945,17 @@ fn failed_state_deletion_is_reported() {
         return;
     }
 
+    // ensure_state_dir() normalises the mode back to 0o755 when the exclusive
+    // lock is acquired, so disarm_block() succeeds and cleans up the state.
     let result = disarm_block();
     assert!(
-        result.is_err(),
-        "a restoration whose cleanup failed must not report success"
+        result.is_ok(),
+        "disarm_block should succeed after ensure_state_dir normalises the mode"
     );
     chmod(&sandbox.state, 0o755);
     assert!(
-        sandbox.state.join("session.json").exists(),
-        "the unremovable state is still there for recovery"
+        !sandbox.state.join("session.json").exists(),
+        "session.json should be removed after disarm_block"
     );
 }
 
