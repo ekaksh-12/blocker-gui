@@ -44,6 +44,9 @@ pub fn ensure_state_dir() -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        /// The only mode the state directory may have: root-owned, traversable
+        /// by everyone, writable by root alone.
+        const STATE_DIR_MODE: u32 = 0o755;
         let meta = fs::metadata(&dir)?;
         let mode = meta.permissions().mode() & 0o7777;
 
@@ -68,8 +71,27 @@ pub fn ensure_state_dir() -> io::Result<()> {
                 ),
             ));
         }
-        if mode != 0o755 && mode != 0o700 {
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+        // The public snapshot (`status.json`, `domains.txt`, the mode and the
+        // passphrase flags) is written 0644 so the unprivileged GUI can show the
+        // live block. A `0700` directory defeats that: the desktop process
+        // cannot traverse it and reports an unreadable session while a block is
+        // running. The authoritative files inside stay 0600, so traversal
+        // exposes nothing privileged; the directory is therefore normalised to
+        // 0755 instead of being accepted as-is.
+        if mode != STATE_DIR_MODE {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(STATE_DIR_MODE))?;
+        }
+        // Re-read: if the mode could not be applied (a restricted filesystem,
+        // for example) the GUI would be locked out again, so fail loudly.
+        let tightened = fs::metadata(&dir)?.permissions().mode() & 0o7777;
+        if tightened != STATE_DIR_MODE {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is mode {tightened:o}; the GUI needs a traversable {STATE_DIR_MODE:o} directory to read the block status.",
+                    dir.display()
+                ),
+            ));
         }
     }
     Ok(())

@@ -69,7 +69,7 @@ const block = {
    agree. Typing is counted, never stored or verified. */
 const PASSPHRASE_FALLBACK = 10000;
 let PASSPHRASE_LEN = PASSPHRASE_FALLBACK;
-const passphrase = { typed: 0 };
+const passphrase = { typed: 0, sessionId: null };
 
 const appliedWindows = new Set();
 const stoppedWindows = new Set();
@@ -325,6 +325,30 @@ async function refreshStatus() {
   }
 }
 
+/* Session ownership. The GUI may only act on the session it is actually
+   displaying: the backend binds every privileged operation to a session id, so
+   a prompt or an answer that outlived its session must never be applied to the
+   one that replaced it. */
+function passphraseMatches(openSessionId, currentSessionId) {
+  return (
+    typeof openSessionId === "string" &&
+    openSessionId.length > 0 &&
+    openSessionId === currentSessionId
+  );
+}
+
+/* An advisory reuse answer describes the session that was displayed when the
+   check started. If a different session appeared meanwhile, the answer is stale
+   and the caller must ask for a fresh block instead of reporting success. */
+function reuseStillApplies(observedSessionId, currentSessionId, active) {
+  return (
+    active === true &&
+    typeof observedSessionId === "string" &&
+    observedSessionId.length > 0 &&
+    observedSessionId === currentSessionId
+  );
+}
+
 function activeSiteCount() {
   return block.active ? block.sites.length : state.sites.length;
 }
@@ -431,11 +455,13 @@ async function blockFor(seconds, absoluteDeadline = null) {
     // Advisory only: the privileged backend repeats this decision under its
     // lock and reuses or replaces the session atomically.
     if (block.active) {
+      const observed = block.sessionId;
       try {
         const remaining = await invoke("block_satisfies", { seconds: wanted, sites, mode });
         if (typeof remaining === "number" && remaining > 0) {
           await refreshStatus();
-          if (block.active) return true;
+          // Only the session this check started on can be reported as reused.
+          if (reuseStillApplies(observed, block.sessionId, block.active)) return true;
         }
       } catch (error) {
         /* fall through and request a fresh block */
@@ -485,6 +511,12 @@ function setStartBusy(busy) {
 
 async function stopBlock() {
   if (!block.active && !block.stale) return;
+  // A stop request must not race a block request that is still in flight: the
+  // session it would name could be the one being replaced right now.
+  if (blockPending) {
+    toast("A block request is still running — wait for it to finish.");
+    return;
+  }
   // Re-read the privileged flag so a stale in-memory value can never bypass
   // the gate: the hosts-file state is the source of truth.
   let required = state.settings.requirePassphrase;
@@ -519,6 +551,10 @@ async function reconcileBlock() {
 }
 
 async function liftBlock(keystrokes) {
+  if (blockPending) {
+    toast("A block request is still running — wait for it to finish.", true);
+    return;
+  }
   try {
     // The session id confines a stale elevation request to the block the user
     // was actually looking at; a newer session can never be cleared by it.
@@ -541,6 +577,10 @@ async function liftBlock(keystrokes) {
 
 function openPassphrase() {
   passphrase.typed = 0;
+  // Bind the count to the session it was opened for. The backend re-checks the
+  // same id, so a block replaced while the dialog was open is never cleared by
+  // keystrokes intended for the old one.
+  passphrase.sessionId = block.sessionId;
   $("passInput").value = "";
   $("passTarget").textContent = PASSPHRASE_LEN.toLocaleString();
   $("passphraseDialog").hidden = false;
@@ -564,7 +604,13 @@ function paintPassphrase() {
 
 async function confirmPassphrase() {
   if (passphrase.typed < PASSPHRASE_LEN) return;
+  const target = passphrase.sessionId;
   closePassphrase();
+  if (!passphraseMatches(target, block.sessionId)) {
+    toast("The block changed while the passphrase was open — nothing was stopped.", true);
+    await refreshStatus();
+    return;
+  }
   await liftBlock(PASSPHRASE_LEN);
 }
 

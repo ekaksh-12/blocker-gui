@@ -116,6 +116,36 @@ test("an autumn window accounts for the repeated hour", () => {
   );
 });
 
+test("a passphrase only counts for the session it was opened for", () => {
+  // The prompt captured session A; by the time it is confirmed the backend is
+  // displaying session B (a schedule replaced the block).
+  assert.equal(app.passphraseMatches("session-a", "session-a"), true);
+  assert.equal(
+    app.passphraseMatches("session-a", "session-b"),
+    false,
+    "keystrokes typed for one session must not clear another",
+  );
+  assert.equal(
+    app.passphraseMatches(null, null),
+    false,
+    "a session-less block can never be confirmed by a passphrase prompt",
+  );
+});
+
+test("a reuse answer only applies to the session that was displayed", () => {
+  assert.equal(app.reuseStillApplies("session-a", "session-a", true), true);
+  assert.equal(
+    app.reuseStillApplies("session-a", "session-b", true),
+    false,
+    "a session replaced during the check is not reused",
+  );
+  assert.equal(
+    app.reuseStillApplies("session-a", "session-a", false),
+    false,
+    "an inactive block is never reported as reused",
+  );
+});
+
 test("a disabled window or a matching start and end never fires", () => {
   const now = new Date(2026, 5, 1, 10, 0);
   assert.equal(

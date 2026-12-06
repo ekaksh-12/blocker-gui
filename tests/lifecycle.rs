@@ -1871,3 +1871,141 @@ fn a_stale_helper_cannot_finalise_a_newer_transaction() {
     assert_eq!(load_journal_for_tests().expect("journal"), Some(session_d));
     assert!(sandbox.read().contains("news.com"));
 }
+
+/// 6.1: the state directory must stay traversable, otherwise the unprivileged
+/// GUI cannot read the public snapshot and reports an unreadable session while
+/// a block is live.
+#[test]
+fn the_state_directory_is_normalised_to_a_traversable_mode() {
+    let sandbox = Sandbox::new("state-dir-mode");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&sandbox.state, fs::Permissions::from_mode(0o700))
+            .expect("hide the state directory");
+    }
+
+    blocker::paths::ensure_state_dir().expect("ensure state dir");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&sandbox.state)
+            .expect("stat state dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "a 0700 directory hides status.json from the unprivileged GUI"
+        );
+    }
+}
+
+/// 6.2: a directory does not become a lock, however it is opened.
+#[test]
+fn a_directory_at_the_lock_path_is_refused() {
+    let sandbox = Sandbox::new("lock-directory");
+    fs::create_dir(sandbox.state.join("session.lock")).expect("place a directory at the lock path");
+
+    let error = match ExclusiveLock::acquire(Duration::from_millis(100)) {
+        Ok(_) => panic!("a directory must not be usable as the privileged lock"),
+        Err(error) => error,
+    };
+    assert!(
+        !error.to_string().is_empty(),
+        "the refusal explains why: {error}"
+    );
+}
+
+/// 6.2: a symbolic link at the lock path would let another principal choose the
+/// inode that is locked, so it must never be followed.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_lock_file_is_refused() {
+    let sandbox = Sandbox::new("lock-symlink");
+    let elsewhere = sandbox.root.join("elsewhere.lock");
+    fs::write(&elsewhere, b"").expect("create the link target");
+    std::os::unix::fs::symlink(&elsewhere, sandbox.state.join("session.lock"))
+        .expect("plant a symlink at the lock path");
+
+    assert!(
+        ExclusiveLock::acquire(Duration::from_millis(100)).is_err(),
+        "a symlinked lock file must be refused, not followed"
+    );
+}
+
+/// 6.2: a lock file that others can write is restricted before it is used.
+#[cfg(unix)]
+#[test]
+fn a_world_writable_lock_file_is_tightened_before_use() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new("lock-mode");
+    let path = sandbox.state.join("session.lock");
+    fs::write(&path, b"").expect("pre-create the lock file");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).expect("loosen the lock file");
+
+    let lock = ExclusiveLock::acquire(Duration::from_secs(5)).expect("acquire the lock");
+    let mode = fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "the lock file is restricted to its owner");
+    drop(lock);
+}
+
+/// 8.1: the DNS flush is a recorded request that a test run skips instead of
+/// shelling out to the real resolver.
+#[test]
+fn dns_flushes_are_requested_and_skipped_under_test() {
+    let sandbox = Sandbox::new("dns-flush");
+    let (requests_before, skips_before) = blocker::dns_flush_counters_for_tests();
+
+    apply(Mode::Blacklist, &domains(&["youtube.com"])).expect("apply");
+    clean_block().expect("clean");
+
+    let (requests, skips) = blocker::dns_flush_counters_for_tests();
+    assert!(
+        requests >= requests_before + 2,
+        "applying and cleaning each ask for a flush"
+    );
+    assert_eq!(
+        requests - requests_before,
+        skips - skips_before,
+        "under test every request is skipped, never executed"
+    );
+    assert_eq!(sandbox.read().trim_end(), ORIGINAL.trim_end());
+}
+
+/// 8.3 (matrix 34): parallel domain edits are serialised by the exclusive lock,
+/// so no addition is lost to a read-modify-write race.
+#[test]
+fn concurrent_domain_edits_are_serialised() {
+    let sandbox = Sandbox::new("concurrent-domains");
+
+    let mut workers = Vec::new();
+    for worker in 0..4 {
+        workers.push(std::thread::spawn(move || {
+            for index in 0..10 {
+                let domain = format!("w{worker}-{index}.example.com");
+                blocker::add_domain(&domain).expect("add domain");
+            }
+        }));
+    }
+    for worker in workers {
+        worker.join().expect("worker thread");
+    }
+
+    let listed = blocker::load_domains();
+    assert_eq!(
+        listed.len(),
+        40,
+        "every concurrent addition survived: {listed:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.domains_file())
+            .expect("read domains")
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count(),
+        40
+    );
+}

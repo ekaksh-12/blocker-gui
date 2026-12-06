@@ -875,11 +875,32 @@ fn run_trusted(name: &str, args: &[&str]) {
     }
 }
 
+/// How many DNS flushes were requested and how many were skipped because the
+/// process is a test run. Exposed so the lifecycle suite can prove that a block
+/// never shells out to the resolver under test while still asking for the flush
+/// that production performs.
+#[cfg(all(debug_assertions, feature = "test-overrides"))]
+pub fn dns_flush_counters_for_tests() -> (usize, usize) {
+    (
+        DNS_FLUSH_REQUESTS.load(std::sync::atomic::Ordering::SeqCst),
+        DNS_FLUSH_REQUESTS_SKIPPED.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+#[cfg(all(debug_assertions, feature = "test-overrides"))]
+static DNS_FLUSH_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(debug_assertions, feature = "test-overrides"))]
+static DNS_FLUSH_REQUESTS_SKIPPED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Best-effort DNS cache flush so hosts-file changes take effect immediately.
 pub fn flush_dns_cache() {
+    #[cfg(all(debug_assertions, feature = "test-overrides"))]
+    DNS_FLUSH_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // Tests must never touch the real resolver cache.
     #[cfg(all(debug_assertions, feature = "test-overrides"))]
     if std::env::var_os("BLOCKER_SKIP_DNS_FLUSH").is_some() {
+        DNS_FLUSH_REQUESTS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return;
     }
     #[cfg(target_os = "linux")]

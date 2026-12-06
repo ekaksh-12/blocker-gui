@@ -27,6 +27,8 @@ pub use blocker::{arm_block, mark_watcher_ready_for_tests};
 // Test support that must never be reachable from a production build.
 #[cfg(all(debug_assertions, feature = "test-overrides"))]
 pub use blocker::load_journal_for_tests;
+#[cfg(all(debug_assertions, feature = "test-overrides"))]
+pub use hosts::dns_flush_counters_for_tests;
 pub use hosts::{
     Mode, RepairOptions, add_domain, apply, canonicalize_domains, clean_block, hosts_fingerprint,
     is_blocked, latest_repair_backup, list_domains, load_domains, normalize_domain,
