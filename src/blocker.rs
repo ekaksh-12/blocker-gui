@@ -3,7 +3,7 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
@@ -13,8 +13,8 @@ use crate::hosts::{Mode, apply, canonicalize_domains, clean_block};
 use crate::lock::ExclusiveLock;
 use crate::paths;
 use crate::watcher::{
-    ProcessWatcherLauncher, READY_TIMEOUT, RecoveryOutcome, RollbackFailure, RolledBack,
-    RolledBackState, WatcherLauncher,
+    ProcessInstance, ProcessWatcherLauncher, READY_TIMEOUT, RecoveryOutcome, RollbackFailure,
+    RolledBack, RolledBackState, WatcherLauncher, process_instance,
 };
 
 /// Default keystrokes needed to lift a block early, shared by the CLI and the GUI.
@@ -1650,6 +1650,43 @@ struct WatcherReadiness {
     session_id: String,
     pid: u32,
     started_at: u64,
+    /// Unique per watcher run. A PID identifies a process, not a watcher: two
+    /// watcher threads in one process must still be distinguishable, and a
+    /// record left by our own process must not be mistaken for our own claim.
+    #[serde(default)]
+    token: String,
+    /// Boot identity and process start time, so a recycled PID is rejected.
+    #[serde(default)]
+    boot_id: Option<String>,
+    #[serde(default)]
+    pid_start: Option<u64>,
+}
+
+impl WatcherReadiness {
+    fn instance(&self) -> ProcessInstance {
+        ProcessInstance {
+            boot_id: self.boot_id.clone(),
+            start: self.pid_start,
+        }
+    }
+
+    /// True when the recorded watcher is this process instance and still alive.
+    fn is_live(&self) -> bool {
+        pid_alive(self.pid) && self.instance().same_instance(&process_instance(self.pid))
+    }
+}
+
+/// Counter that keeps watcher tokens unique inside one process.
+static WATCHER_TOKENS: AtomicU64 = AtomicU64::new(0);
+
+/// A token identifying one watcher run, unique across processes and threads.
+fn new_watcher_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let sequence = WATCHER_TOKENS.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos}-{sequence}", std::process::id())
 }
 
 fn read_watcher_readiness() -> Option<WatcherReadiness> {
@@ -1695,13 +1732,43 @@ fn pid_alive(_pid: u32) -> bool {
     false
 }
 
-/// True only when the readiness record was written for `session` and the
-/// process that wrote it is still alive. A marker left behind by a watcher that
-/// exited, or by an earlier session, never satisfies a new request.
+/// True only when the readiness record was written for `session` by a process
+/// instance that is still alive.
+///
+/// A marker left behind by a watcher that exited, by an earlier session, by a
+/// previous boot, or by a PID that has since been recycled never satisfies a new
+/// request.
 pub fn watcher_is_ready(session: &str) -> bool {
     read_watcher_readiness()
-        .map(|ready| ready.session_id == session && pid_alive(ready.pid))
+        .map(|ready| ready.session_id == session && ready.is_live())
         .unwrap_or(false)
+}
+
+/// Result of trying to become the watcher for a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ownership {
+    /// This watcher now owns the session.
+    Claimed,
+    /// Another live watcher already owns it.
+    AlreadyOwned,
+}
+
+/// Claim `session` for this watcher, atomically.
+///
+/// Must run while the exclusive lock is held: the duplicate check and the
+/// readiness write then form one indivisible step, so two watchers starting at
+/// the same moment cannot both read "nobody owns this session" — the second one
+/// observes the first one's record and exits.
+fn claim_watcher_ownership(session: &str, token: &str) -> io::Result<Ownership> {
+    if let Some(existing) = read_watcher_readiness()
+        && existing.session_id == session
+        && existing.token != token
+        && existing.is_live()
+    {
+        return Ok(Ownership::AlreadyOwned);
+    }
+    mark_watcher_ready_with(session, token)?;
+    Ok(Ownership::Claimed)
 }
 
 /// Wait until a live watcher for `session` has proved readiness.
@@ -1729,13 +1796,21 @@ pub fn mark_watcher_ready_for_tests(session: &str) {
 }
 
 fn mark_watcher_ready(session: &str) -> io::Result<()> {
+    mark_watcher_ready_with(session, &new_watcher_token())
+}
+
+fn mark_watcher_ready_with(session: &str, token: &str) -> io::Result<()> {
     if session.is_empty() {
         return Ok(());
     }
+    let instance = process_instance(std::process::id());
     let readiness = WatcherReadiness {
         session_id: session.to_string(),
         pid: std::process::id(),
         started_at: now_secs(),
+        token: token.to_string(),
+        boot_id: instance.boot_id,
+        pid_start: instance.start,
     };
     let content = serde_json::to_vec(&readiness)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -2541,23 +2616,13 @@ pub fn wait_unlock_controlled(
         .or_else(|| SessionState::read().map(|s| s.session_id))
         .unwrap_or_default();
 
-    // A live watcher already owns this session: do not start a duplicate.
-    // A readiness record is written only *after* a watcher has entered its
-    // loop, so finding a live one here means another watcher already owns this
-    // session. Two watchers would race on the restore, so the second exits.
-    if !my_session.is_empty()
-        && let Some(existing) = read_watcher_readiness()
-        && existing.session_id == my_session
-        && pid_alive(existing.pid)
-    {
-        return WatchOutcome::Stopped;
-    }
-
     let started = Instant::now();
     let mut servers_started = false;
-    // Readiness is only claimed once this process has actually reached the state
-    // it needs, not on start-up.
-    let mut ready_marked = false;
+    // Ownership is claimed exactly once, while the exclusive lock is held. The
+    // duplicate check cannot happen before the lock: two watchers starting
+    // together would both observe "nobody owns this session".
+    let token = new_watcher_token();
+    let mut claimed = my_session.is_empty();
     let server_stop = Arc::new(AtomicBool::new(false));
 
     let outcome = loop {
@@ -2599,9 +2664,15 @@ pub fn wait_unlock_controlled(
                             // A newer session owns the block now; leave it alone.
                             finished = true;
                         } else {
-                            if !ready_marked {
-                                match mark_watcher_ready(&my_session) {
-                                    Ok(()) => ready_marked = true,
+                            if !claimed {
+                                match claim_watcher_ownership(&my_session, &token) {
+                                    Ok(Ownership::Claimed) => claimed = true,
+                                    Ok(Ownership::AlreadyOwned) => {
+                                        // Another live watcher owns this session;
+                                        // a second one would race it on the
+                                        // restore.
+                                        break WatchOutcome::Stopped;
+                                    }
                                     Err(error) => {
                                         record_recovery_error(&format!(
                                             "The watcher could not record its readiness: {error}"
@@ -2666,7 +2737,11 @@ pub fn wait_unlock_controlled(
     };
 
     server_stop.store(true, Ordering::SeqCst);
-    let _ = clear_watcher_ready(&my_session);
+    // Only the owner clears the record: a rejected duplicate must not delete the
+    // live watcher's marker.
+    if claimed {
+        let _ = clear_watcher_ready(&my_session);
+    }
     outcome
 }
 

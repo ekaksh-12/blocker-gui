@@ -80,6 +80,113 @@ impl WatcherLauncher for ProcessWatcherLauncher {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Process-instance identity
+// ---------------------------------------------------------------------------
+
+/// Identity of one process instance.
+///
+/// A PID is not identity: the kernel recycles it. Recording when the process
+/// started, and which boot it belongs to, lets a readiness check reject a record
+/// whose PID now belongs to an unrelated process (and reject records that
+/// survived a reboot, where start times are not comparable).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ProcessInstance {
+    /// Kernel boot identifier, where the platform exposes one.
+    pub(crate) boot_id: Option<String>,
+    /// Process start time in platform units (Linux: clock ticks since boot,
+    /// Windows: 100 ns intervals since 1601).
+    pub(crate) start: Option<u64>,
+}
+
+impl ProcessInstance {
+    /// True when both values can only describe the same process instance.
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        if let (Some(mine), Some(theirs)) = (self.boot_id.as_deref(), other.boot_id.as_deref())
+            && mine != theirs
+        {
+            return false;
+        }
+        match (self.start, other.start) {
+            (Some(mine), Some(theirs)) => mine == theirs,
+            // Without a recorded start time this degrades to PID liveness, which
+            // is what older records and platforms without a start time get.
+            _ => true,
+        }
+    }
+}
+
+/// Read the identity of `pid`, or as much of it as the platform provides.
+pub(crate) fn process_instance(pid: u32) -> ProcessInstance {
+    ProcessInstance {
+        boot_id: boot_id(),
+        start: process_start(pid),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn process_start(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `comm` may contain spaces and parentheses, so the numeric fields begin
+    // after the last ')' — field 22 (starttime) is index 19 there.
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+#[cfg(windows)]
+fn boot_id() -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+fn process_start(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = creation;
+    let mut user = creation;
+    let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return None;
+    }
+    Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+}
+
+/// macOS and other platforms expose no start time here, so readiness falls back
+/// to PID liveness there. That gap is documented in the remediation report.
+#[cfg(not(any(target_os = "linux", windows)))]
+fn boot_id() -> Option<String> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn process_start(_pid: u32) -> Option<u64> {
+    None
+}
+
 /// What a rollback did to the previous session's records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RolledBackState {

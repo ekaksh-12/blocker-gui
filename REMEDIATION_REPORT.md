@@ -773,7 +773,9 @@ than the algorithm itself. This section records the corrections.
 | 4.2 | Windows task: `-RunLevel Highest` does not grant administrator rights; PATH lookup | P0 | IMPLEMENTED BUT NOT VERIFIED |
 | 4.3 | macOS daemon: wrong arguments, `/usr/local/bin/blocker`, privileged `/tmp` logs | P0 | IMPLEMENTED BUT NOT VERIFIED |
 | 4.4 | Startup migration through privileged reconciliation | P0 | PARTIALLY FIXED (unchanged) |
-| 5.1–5.4 | Atomic watcher ownership, process-instance identity, recovery-aware reuse, protected-session replacement | P1 | NOT FIXED (this round) |
+| 5.1 | Watcher ownership was checked before the lock, so two simultaneous watchers could both conclude nobody owned the session | P1 | FIXED AND VERIFIED |
+| 5.2 | Readiness accepted any live PID; a recycled PID passed the check and a stale record survived reboots | P1 | FIXED AND VERIFIED (Linux/Windows); PARTIALLY on macOS |
+| 5.3–5.4 | Recovery-aware reuse, protected-session replacement | P1 | NOT FIXED (this round) |
 | 6.1 | State-directory traversal (`0700` root directory hides public metadata) | P1 | PARTIALLY FIXED (unchanged) |
 | 6.2 | Lock-file ownership/type/permission validation | P1 | NOT FIXED |
 | 6.3 | Windows ACL semantics | P1 | NOT FIXED |
@@ -868,6 +870,21 @@ runs `/Applications/Blocker.app/Contents/MacOS/Blocker --elevated resume` as a
 root LaunchDaemon, keeps `RunAtLoad`, and no longer writes privileged logs to
 `/tmp`.
 
+**5.1/5.2 — atomic ownership and process-instance identity.**
+`wait_unlock_controlled` no longer checks for a duplicate watcher before taking
+its lock. The check and the readiness write are one step, `claim_watcher_ownership`
+(`src/blocker.rs`), executed under the exclusive lock: the second watcher observes
+the first one's record and exits `Stopped`, and only the owner clears the marker on
+exit. The readiness record now stores a per-watcher `token` (so two watchers in one
+process are distinguishable), the kernel `boot_id` and the process start time
+(`pid_start`, from `/proc/<pid>/stat` field 22 on Linux, `GetProcessTimes` on
+Windows). `watcher_is_ready` accepts a record only when its session matches, the
+PID is alive, and the live process is the *same instance* that wrote it
+(`ProcessInstance::same_instance` in `src/watcher.rs`). A recycled PID, or a record
+left over from an earlier boot, therefore fails. macOS exposes no start time in
+this code path, so readiness there still degrades to PID liveness — documented in
+§15.5.
+
 **6.4 — trusted subprocesses.** `hosts::flush_dns_cache` now resolves
 `resolvectl`, `systemd-resolve`, `dscacheutil`, `killall` and `ipconfig` through
 `hosts::trusted_command` (absolute `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`, or
@@ -888,7 +905,7 @@ crashes rustc on this host), from the repository root.
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo check --locked --all-targets --features test-overrides` | exit 0, 0 warnings |
 | `cargo clippy --locked --all-targets --features test-overrides -- -D warnings` | exit 0 |
-| `cargo test --locked --features test-overrides` | exit 0 — **30 unit + 7 domain + 47 lifecycle = 84 tests**, 0 failed (37 lifecycle tests preserved, 10 added) |
+| `cargo test --locked --features test-overrides` | exit 0 — **30 unit + 7 domain + 49 lifecycle = 86 tests**, 0 failed (the 37 pre-audit lifecycle tests are all preserved) |
 | `cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml` | exit 0, 0 warnings |
 | `node --check desktop/ui/app.js` | exit 0 |
 | `node --test desktop/ui/app.test.js` | exit 0 — 8 tests, 0 failed |
@@ -912,6 +929,8 @@ New regression tests (all passing):
 | `failed_status_publication_keeps_the_transaction_recoverable` | 3.1 — pre-commit failure |
 | `post_commit_cleanup_failure_never_rolls_the_session_back` | 3.1/3.2 — post-commit recovery |
 | `a_stale_helper_cannot_finalise_a_newer_transaction` | 3.4 — stale finaliser refused |
+| `simultaneous_watchers_claim_exactly_one_ownership` | 5.1 — four watchers released from one barrier; exactly one keeps the session, three exit `Stopped` |
+| `a_reused_pid_does_not_pass_the_readiness_check` | 5.2 — a record with a live PID but a different start time is rejected; restoring the real start time makes it valid again |
 
 Not run, and therefore not claimed: any real elevated (`pkexec`/UAC/osascript)
 execution, an actual `blocker-desktop --elevated wait` child process,
@@ -939,10 +958,9 @@ GitHub Actions workflows.
 
 ### 15.5 Remaining limitations
 
-1. Phases 5–7 and most of 8–9 of this assignment are untouched: atomic watcher
-   ownership, PID-reuse/process-instance identity, recovery-aware reuse,
-   protected-session replacement, lock-file/Windows ACL validation, the frontend
-   session-ownership policy and the packaging/CI findings.
+1. Phases 5.3–7 and most of 8–9 of this assignment are untouched:
+   recovery-aware reuse, protected-session replacement, lock-file/Windows ACL
+   validation, the frontend session-ownership policy and the packaging/CI findings.
 2. Fault-injection coverage is partial (2.3): hosts write failure, malformed
    markers and status-removal failure are covered; hosts *read* failure,
    replacement failure, session-state-removal failure and recovery-journal
@@ -954,7 +972,12 @@ GitHub Actions workflows.
    or exercised on its platform.
 5. `ensure_state_dir` still accepts a root-owned `0700` directory, which hides the
    public status from the GUI (6.1).
-6. No Windows/macOS build, no real elevation, no `makepkg`, no CI run.
+6. No Windows/macOS build, no real elevation, no `makepkg`, no CI run. In
+   particular the Windows process-start branch of 5.2 has never been compiled
+   for Windows.
+7. macOS exposes no process start time in this code path, so readiness there
+   still relies on PID liveness alone; Linux (`/proc/<pid>/stat`) and Windows
+   (`GetProcessTimes`) do reject a recycled PID (5.2).
 
 **Recommendation unchanged:** v0.2.5 is not ready to tag. Phases 5–9 remain open,
 and every platform integration above is unverified natively. No commit, tag,

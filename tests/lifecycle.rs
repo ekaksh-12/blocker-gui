@@ -712,6 +712,85 @@ fn duplicate_watchers_are_rejected() {
     assert_eq!(outcome, WatchOutcome::Stopped);
 }
 
+/// The ownership claim and the readiness write happen in one locked step, so a
+/// group of watchers released at the same instant elects exactly one owner.
+#[test]
+fn simultaneous_watchers_claim_exactly_one_ownership() {
+    let _sandbox = Sandbox::new("atomic-watcher-claim");
+    let session = arm_block(600, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm");
+    assert!(
+        !watcher_is_ready(&session),
+        "the test commit helper clears its own marker"
+    );
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let barrier = barrier.clone();
+            let session = session.clone();
+            std::thread::spawn(move || {
+                let control = WatcherControl::without_focus_page(Some(Duration::from_secs(2)));
+                barrier.wait();
+                wait_unlock_controlled(Some(session), control)
+            })
+        })
+        .collect();
+
+    let outcomes: Vec<WatchOutcome> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("join watcher"))
+        .collect();
+
+    let owners = outcomes
+        .iter()
+        .filter(|outcome| **outcome != WatchOutcome::Stopped)
+        .count();
+    assert_eq!(
+        owners, 1,
+        "exactly one watcher may own a session: {outcomes:?}"
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| **outcome == WatchOutcome::Stopped)
+            .count(),
+        3
+    );
+}
+
+/// A live PID is not enough: if the kernel recycled the recorded PID, the
+/// readiness record names a different process instance and must be rejected.
+#[test]
+fn a_reused_pid_does_not_pass_the_readiness_check() {
+    let sandbox = Sandbox::new("reused-pid");
+    let session = arm_block(600, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm");
+    mark_watcher_ready_for_tests(&session);
+    assert!(watcher_is_ready(&session), "a fresh record is accepted");
+
+    let path = sandbox.state.join("watcher.ready");
+    let raw = fs::read_to_string(&path).expect("read readiness");
+    let mut record: serde_json::Value = serde_json::from_str(&raw).expect("parse readiness");
+    let Some(start) = record.get("pid_start").and_then(|value| value.as_u64()) else {
+        // Platforms that expose no process start time fall back to PID liveness.
+        return;
+    };
+    assert!(start > 0, "a real process has a start time");
+
+    // Same live PID, different start time: exactly what a recycled PID looks
+    // like to a readiness check.
+    record["pid_start"] = serde_json::json!(start.saturating_add(1));
+    fs::write(&path, serde_json::to_vec(&record).expect("encode")).expect("rewrite");
+    assert!(
+        !watcher_is_ready(&session),
+        "a reused PID must not satisfy the readiness check"
+    );
+
+    // The real instance still counts.
+    record["pid_start"] = serde_json::json!(start);
+    fs::write(&path, serde_json::to_vec(&record).expect("encode")).expect("rewrite");
+    assert!(watcher_is_ready(&session));
+}
+
 /// A readiness record from a process that has exited is stale, not healthy.
 #[cfg(unix)]
 #[test]
