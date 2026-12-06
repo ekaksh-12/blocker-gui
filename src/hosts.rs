@@ -924,7 +924,7 @@ pub fn flush_dns_cache() {
 
 /// Restore exact hosts-file bytes captured by a transaction journal, bypassing
 /// marker parsing. The caller already holds the exclusive lock.
-pub(crate) fn restore_hosts_content(content: &str) -> io::Result<()> {
+pub(crate) fn restore_hosts_content(expected_current: &str, content: &str) -> io::Result<()> {
     #[cfg(all(debug_assertions, feature = "test-overrides"))]
     if std::env::var_os("BLOCKER_FAIL_HOSTS_RESTORE").is_some() {
         return Err(io::Error::other("injected hosts-restore failure"));
@@ -942,12 +942,19 @@ pub(crate) fn restore_hosts_content(content: &str) -> io::Result<()> {
     // Re-read the file content immediately before replacing to avoid a
     // race where an external editor changed the file between our initial read
     // and the atomic replacement.
-    let _current = fs::read(&target).map_err(|error| {
+    let current = fs::read_to_string(&target).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("hosts file changed during restore: {error}"),
         )
     })?;
+    // Validate that the current file still matches the expected content from
+    // the reconciliation operation before performing the atomic replacement.
+    if current != expected_current {
+        return Err(io::Error::other(
+            "The hosts file was edited outside Blocker during reconciliation; refusing to overwrite external changes.",
+        ));
+    }
     let meta = fs::metadata(&target)?;
     atomic_replace(&target, content, &meta)?;
     Ok(())

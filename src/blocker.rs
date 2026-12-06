@@ -837,30 +837,39 @@ fn sync_state_dir() {
 fn clear_transaction_files() -> io::Result<()> {
     let mut failures = Vec::new();
 
-    match fs::remove_file(paths::transaction_path()) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => failures.push(format!("{}: {error}", paths::transaction_path().display())),
-    }
+    // Remove the journal FIRST. If this fails, do NOT continue deleting
+    // the recovery backups — the surviving journal must retain all recovery
+    // material for safe reconciliation on next startup.
+    let journal_removed = match fs::remove_file(paths::transaction_path()) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(error) => {
+            failures.push(format!("{}: {error}", paths::transaction_path().display()));
+            false
+        }
+    };
     sync_state_dir();
 
-    for path in [
-        paths::transaction_hosts_path(),
-        paths::transaction_domains_path(),
-    ] {
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => failures.push(format!("{}: {error}", path.display())),
+    // Only delete backup files if journal removal succeeded.
+    if journal_removed {
+        for path in [
+            paths::transaction_hosts_path(),
+            paths::transaction_domains_path(),
+        ] {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => failures.push(format!("{}: {error}", path.display())),
+            }
         }
+        sync_state_dir();
     }
-    sync_state_dir();
 
     if failures.is_empty() {
         Ok(())
     } else {
         Err(io::Error::other(format!(
-            "could not remove the transaction journal ({})",
+            "could not remove transaction files ({})",
             failures.join("; ")
         )))
     }
@@ -1012,7 +1021,7 @@ fn restore_hosts_conflict_aware(
         return Ok(RestoreKind::Unchanged);
     }
     if expected.is_some_and(|expected| expected == current) {
-        crate::hosts::restore_hosts_content(&target)
+        crate::hosts::restore_hosts_content(&current, &target)
             .map_err(|error| RollbackFailure::Failed(format!("hosts file: {error}")))?;
         return Ok(RestoreKind::Restored);
     }
@@ -1022,7 +1031,7 @@ fn restore_hosts_conflict_aware(
         if target == previous {
             return Ok(RestoreKind::Unchanged);
         }
-        crate::hosts::restore_hosts_content(&target)
+        crate::hosts::restore_hosts_content(&current, &target)
             .map_err(|error| RollbackFailure::Failed(format!("hosts file: {error}")))?;
         return Ok(RestoreKind::Restored);
     }
@@ -1059,7 +1068,7 @@ fn restore_hosts_conflict_aware(
         ))
     })?;
 
-    crate::hosts::restore_hosts_content(&restored)
+    crate::hosts::restore_hosts_content(&current, &restored)
         .map_err(|error| RollbackFailure::Failed(format!("hosts file: {error}")))?;
     Ok(RestoreKind::ConflictReconciled(conflict_path))
 }
@@ -1361,6 +1370,28 @@ pub fn finalize_transaction(session: &str) -> io::Result<bool> {
 
     // If already committed, just finish cleanup without re-finalising.
     if journal.stage == TxStage::Committed {
+        // Confirm the current session has not expired.
+        let current = SessionState::read_strict()?;
+        let session_expired = match &current {
+            Some(state) => state.unlock_at <= now_secs() || state.session_id != session,
+            None => true,
+        };
+
+        if session_expired {
+            // Session has expired — perform safe restoration rather than
+            // starting an unnecessary watcher, and retain recovery info.
+            let _ = clear_transaction_files();
+            clear_recovery_error();
+            return Ok(false);
+        }
+
+        // Confirm the correct watcher owns the session.
+        let watcher_owns_session = matches!(current, Some(state) if state.session_id == session);
+        if !watcher_owns_session {
+            // A different session now owns this journal — do not finalise.
+            return Ok(false);
+        }
+
         // Clear pending markers if still present.
         if fs::read_to_string(paths::watcher_pending_path())
             .map(|value| value.trim() == session)
@@ -1368,6 +1399,16 @@ pub fn finalize_transaction(session: &str) -> io::Result<bool> {
         {
             let _ = fs::remove_file(paths::watcher_pending_path());
         }
+
+        // Publish accurate public status for the committed session.
+        if let Err(error) = publish_status(&journal.next_state, false, true, false) {
+            // Record the failure but still complete idempotent cleanup.
+            // The status repair remains pending for the next recovery attempt.
+            record_recovery_error(&format!(
+                "Status publication failed during commit finalisation ({error});                the block itself is unaffected."
+            ));
+        }
+
         // Attempt idempotent cleanup.
         let _ = clear_transaction_files();
         clear_recovery_error();
@@ -1493,29 +1534,74 @@ pub fn rollback_transaction_for_session_detailed(session: &str) -> io::Result<Ro
             },
         });
     }
-    // Do not fall through to rollback_if_session_matches_inner for a
-    // committed session — once a transaction has durably committed, a
-    // rollback request must not destroy the committed session.
-    // Only roll back uncommitted transactions.
-    let journal = load_journal().ok().flatten();
-    let rolled_back = if let Some(j) = &journal {
-        if j.next_state.id() == session
-            && !matches!(j.stage, TxStage::StateCommitted | TxStage::AwaitingWatcher)
-        {
-            rollback_if_session_matches_inner(session)?
-        } else {
-            false
-        }
-    } else {
-        // No journal: only roll back if the session matches and is not
-        // already committed (i.e., no journal means no committed state).
-        rollback_if_session_matches_inner(session)?
+    // Read the journal explicitly — errors must propagate, not be suppressed.
+    let journal = load_journal()?;
+
+    // If no journal exists, there is no active transaction to roll back.
+    let Some(j) = journal else {
+        return Ok(RollbackOutcome {
+            rolled_back: false,
+            previous_session: None,
+            recovery: RecoveryOutcome::NothingToRollBack,
+            warnings: Vec::new(),
+        });
     };
-    Ok(RollbackOutcome {
-        rolled_back,
-        previous_session: None,
-        recovery: RecoveryOutcome::NothingToRollBack,
-        warnings: Vec::new(),
+
+    // Roll back only uncommitted transactions.
+    // A retained journal with a committed stage means the session is durable.
+    if matches!(j.stage, TxStage::StateCommitted | TxStage::AwaitingWatcher) {
+        // Committed session: do not roll back.
+        return Ok(RollbackOutcome {
+            rolled_back: false,
+            previous_session: None,
+            recovery: RecoveryOutcome::NothingToRollBack,
+            warnings: Vec::new(),
+        });
+    }
+
+    // Verify this journal belongs to the requested transaction.
+    if j.next_state.id() != session {
+        // Different transaction: do not interfere.
+        return Ok(RollbackOutcome {
+            rolled_back: false,
+            previous_session: None,
+            recovery: RecoveryOutcome::NothingToRollBack,
+            warnings: Vec::new(),
+        });
+    }
+
+    // Perform the rollback for an uncommitted transaction belonging to this session.
+    Ok(match abort_transaction_locked() {
+        Ok(rolled_back) => {
+            let (previous_session, recovery) = match &rolled_back.state {
+                RolledBackState::Restored(id) => (
+                    Some(id.clone()),
+                    RecoveryOutcome::RolledBack {
+                        session: id.clone(),
+                    },
+                ),
+                RolledBackState::ExpiredCleared => (None, RecoveryOutcome::ExpiredSessionCleared),
+                RolledBackState::Nothing => (None, RecoveryOutcome::NothingToRollBack),
+            };
+            RollbackOutcome {
+                rolled_back: true,
+                previous_session,
+                recovery,
+                warnings: rolled_back.warnings,
+            }
+        }
+        Err(RollbackFailure::Conflict(reason)) => RollbackOutcome {
+            rolled_back: false,
+            previous_session: None,
+            recovery: RecoveryOutcome::RecoveryConflict { reason },
+            warnings: Vec::new(),
+        },
+        Err(RollbackFailure::Failed(reason)) => RollbackOutcome {
+            rolled_back: false,
+            previous_session: None,
+            recovery: RecoveryOutcome::RollbackFailed { reason },
+            warnings: Vec::new(),
+        },
     })
 }
 
@@ -2486,8 +2572,12 @@ pub fn kill_all() {
 fn stop_desktop_app() -> bool {
     let me = std::process::id().to_string();
     let mut hit = false;
-    let pgrep = trusted_command("pgrep");
-    let kill = trusted_command("kill");
+    let Some(pgrep) = trusted_command("pgrep") else {
+        return false;
+    };
+    let Some(kill) = trusted_command("kill") else {
+        return false;
+    };
     for name in ["blocker-desktop", "Blocker"] {
         let Ok(output) = Command::new(&pgrep).args(["-x", name]).output() else {
             continue;
@@ -2506,14 +2596,14 @@ fn stop_desktop_app() -> bool {
 
 /// Prefer absolute system paths over whatever an inherited `PATH` points at.
 #[cfg(unix)]
-fn trusted_command(name: &str) -> PathBuf {
+pub(crate) fn trusted_command(name: &str) -> Option<PathBuf> {
     for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
         let candidate = PathBuf::from(dir).join(name);
         if candidate.is_file() {
-            return candidate;
+            return Some(candidate);
         }
     }
-    PathBuf::from(name)
+    None
 }
 
 #[cfg(windows)]
@@ -2606,11 +2696,10 @@ fn start_and_confirm_watcher(session: &str, launcher: &dyn WatcherLauncher) -> i
     match finalize_transaction(session) {
         Ok(true) => Ok(()),
         Ok(false) => {
-            // finalize_transaction returning Ok(false) for a Committed session
-            // means the watcher isn't ready yet — still finish cleanup and
-            // report pending recovery rather than rollback.
-            let _ = clear_transaction_files();
-            clear_recovery_error();
+            // finalize_transaction returning Ok(false) means finalisation conditions
+            // aren't met yet (watcher not ready, ownership changed, etc.). Do not
+            // perform cleanup outside the exclusive lock or delete another session's
+            // recovery files. Report pending recovery.
             Ok(())
         }
         Err(error) => {
