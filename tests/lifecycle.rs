@@ -113,6 +113,7 @@ const FAULT_SWITCHES: &[&str] = &[
     "BLOCKER_FAIL_COMMIT_MARKER",
     "BLOCKER_FAIL_JOURNAL_CLEANUP",
     "BLOCKER_FAIL_HOSTS_RESTORE",
+    "BLOCKER_FAIL_HOSTS_READ",
     "BLOCKER_FAIL_SESSION_REMOVE",
     "BLOCKER_FAIL_STATUS_REMOVE",
     "BLOCKER_INJECT_EXTERNAL_HOSTS_EDIT",
@@ -1747,6 +1748,42 @@ fn hosts_restore_failure_during_expired_cleanup_keeps_recovery_material() {
         current_session_id(),
         Some(session_b),
         "metadata must never be deleted while its hosts entries are still installed"
+    );
+    assert!(is_blocked(), "the block is still installed and still owned");
+    assert!(
+        recovery_error().unwrap_or_default().contains("hosts"),
+        "the failure must be reported"
+    );
+}
+
+/// Fault-injection: a hosts *read* failure during expired cleanup keeps recovery material.
+#[test]
+fn hosts_read_failure_during_expired_cleanup_keeps_recovery_material() {
+    let sandbox = Sandbox::new("expired-hosts-read-failure");
+    let _session_a = arm_block(1, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm A");
+    std::thread::sleep(Duration::from_millis(1200));
+    let session_b = replacement_without_watcher();
+
+    // SAFETY: every test in this binary holds GUARD.
+    unsafe { std::env::set_var("BLOCKER_FAIL_HOSTS_READ", "1") };
+    let launcher = RecordingLauncher::ready(Duration::from_secs(2));
+    let outcome = rollback_and_restore_watcher(&session_b, &launcher).expect("rollback");
+    unsafe { std::env::remove_var("BLOCKER_FAIL_HOSTS_READ") };
+
+    assert!(!outcome.rolled_back);
+    assert!(
+        matches!(outcome.recovery, RecoveryOutcome::RollbackFailed { .. }),
+        "{:?}",
+        outcome.recovery
+    );
+    assert!(
+        sandbox.state.join("transaction.json").exists(),
+        "the journal must survive a failed hosts read"
+    );
+    assert_eq!(
+        current_session_id(),
+        Some(session_b),
+        "metadata must never be deleted while hosts cannot be read"
     );
     assert!(is_blocked(), "the block is still installed and still owned");
     assert!(

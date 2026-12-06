@@ -947,7 +947,11 @@ pub(crate) fn restore_hosts_content(expected_current: &str, content: &str) -> io
     }
     // Re-read the file content immediately before replacing to avoid a
     // race where an external editor changed the file between our initial read
-    // and the atomic replacement.
+    // and the atomic replacement. If BLOCKER_FAIL_HOSTS_READ is set, inject
+    // a failure instead of reading the file.
+    if std::env::var_os("BLOCKER_FAIL_HOSTS_READ").is_some() {
+        return Err(io::Error::other("injected hosts-read failure"));
+    }
     let current = fs::read_to_string(&target).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidData,
