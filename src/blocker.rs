@@ -2534,6 +2534,10 @@ pub fn focus_page_error() -> Option<String> {
 /// Used by repair and backup restoration: an old transaction journal must not be
 /// able to reapply a block that the user has just repaired away.
 pub(crate) fn discard_session_state_locked() -> io::Result<()> {
+    #[cfg(all(debug_assertions, feature = "test-overrides"))]
+    if std::env::var_os("BLOCKER_FAIL_RESTORE").is_some() {
+        return Err(io::Error::other("injected session removal failure"));
+    }
     let session = SessionState::read()
         .map(|state| state.session_id)
         .unwrap_or_else(|| session_view().session_id);
