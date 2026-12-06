@@ -245,6 +245,14 @@ function skipPhase() {
 
 function tick() {
   if (!timer.running) return;
+  // Sync: if the block session changed, stop the timer.
+  if (timer.sessionId && timer.sessionId !== block.sessionId) {
+    timer.running = false;
+    timer.remaining = 0;
+    timer.sessionId = null;
+    renderTimer();
+    return;
+  }
   const remaining = Math.round((timer.deadline - Date.now()) / 1000);
   if (remaining > 0) {
     if (remaining !== timer.remaining) {
