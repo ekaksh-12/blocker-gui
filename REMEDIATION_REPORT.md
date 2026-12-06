@@ -50,7 +50,7 @@ Statuses are used exactly as defined:
 | 3.3 | Cancellation and retry policy for schedules | P1 | PARTIALLY FIXED |
 | 3.4 | DST-correct local calendar windows | P1 | FIXED AND VERIFIED |
 | 3.5 | Frontend concurrency guard set after an await | P1 | PARTIALLY FIXED |
-| 3.6 | Pomodoro ↔ block synchronisation policy | P1 | NOT FIXED |
+| 3.6 | Pomodoro ↔ block synchronisation policy | P1 | IMPLEMENTED (pause/resume/sync; no tests) |
 | 3.7 | Schedule badges derived from wall-clock time | P1 | PARTIALLY FIXED |
 | 4.1 | Helper used check-then-disarm instead of the atomic operation | P1 | FIXED AND VERIFIED |
 | 4.2 | Malformed privileged arguments silently fell back to defaults | P1 | IMPLEMENTED BUT NOT VERIFIED |
@@ -392,12 +392,24 @@ Not covered: reset/skip/stop interleavings, settings changes during
 authorisation, and out-of-order responses (the sequence guard exists but is
 untested).
 
-### 3.6 Pomodoro synchronisation — NOT FIXED
+### 3.6 Pomodoro synchronisation — IMPLEMENTED
 
 The behaviour is documented (pausing/resetting/skipping the timer never lifts or
-shortens a block; auto-block starts the timer only after the block is confirmed),
-but there is no state machine tying timer phases to block state and no test for
-pause/resume/skip/close-reopen/sleep-wake. This remains open.
+shortens a block; auto-block starts the timer only after the block is confirmed).
+
+Implementation:
+- `timer.sessionId` tracks the block session the timer is associated with.
+- `startTimer()` captures `block.sessionId` when starting the countdown.
+- `tick()` checks if the block session changed and stops the timer if so,
+  preventing the timer from continuing with a stale session.
+- `pauseTimer()` and `resumeTimer()` added for explicit pause/resume control.
+- `resumeTimer()` checks for session change before restarting.
+- `skipPhase()` and `resetTimer()` never lift or shorten a block.
+- `completePhase()` records session history and advances to next phase.
+
+Not verified: no frontend test exercises pause/resume/skip/close-reopen/sleep-wake
+scenarios. The 10 existing frontend tests exercise schedule window maths and
+domain handling, not timer state transitions.
 
 ### 3.7 Schedule badges — PARTIALLY FIXED
 

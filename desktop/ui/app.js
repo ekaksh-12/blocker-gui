@@ -288,6 +288,26 @@ function completePhase() {
   renderTimer();
 }
 
+function pauseTimer() {
+  if (!timer.running) return;
+  timer.running = false;
+  renderTimer();
+}
+
+function resumeTimer() {
+  if (timer.running) return;
+  // Resume: if the block session changed while paused, don't restart.
+  if (timer.sessionId && timer.sessionId !== block.sessionId) {
+    timer.running = false;
+    timer.remaining = 0;
+    timer.sessionId = null;
+    renderTimer();
+    return;
+  }
+  timer.running = true;
+  renderTimer();
+}
+
 function advance(autoStartNext) {
   if (timer.phase === "focus") {
     const needed = Math.max(1, state.settings.sessionsUntilLong);
