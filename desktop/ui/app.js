@@ -44,6 +44,7 @@ const timer = {
   remaining: 25 * 60,
   total: 25 * 60,
   deadline: 0,
+  sessionId: null,
 };
 
 const block = {
@@ -225,6 +226,7 @@ async function startTimer() {
 
   timer.deadline = Date.now() + timer.remaining * 1000;
   timer.running = true;
+  timer.sessionId = block.sessionId;
   renderTimer();
 }
 
