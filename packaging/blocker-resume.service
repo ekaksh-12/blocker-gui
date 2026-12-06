@@ -1,19 +1,25 @@
 [Unit]
 Description=Blocker session recovery
 Documentation=https://github.com/ekaksh-12/blocker-gui
-After=network-online.target
-Wants=network-online.target
+After=local-fs.target
+ConditionPathExists=/usr/bin/blocker
 
 [Service]
 Type=oneshot
-# The elevated helper requires passwordless sudo for the specific command.
-# Configure /etc/sudoers.d/blocker with:
-#   %sudo ALL=(ALL) NOPASSWD: /usr/bin/blocker --elevated resume
-ExecStart=/usr/bin/sudo /usr/bin/blocker --elevated resume
-# Run as the user, not root. The sudo above elevates only the blocker command.
-# No ambient capabilities needed — the helper validates the state directory.
-StandardOutput=journal
-StandardError=journal
+# Privileged recovery for a session that outlived its process (reboot, crash,
+# killed watcher): reconcile an interrupted transaction, migrate legacy state,
+# restore a missing watcher and republish the public status.
+#
+# `blocker resume` is the standalone CLI's privileged entry point. It is NOT
+# `blocker --elevated resume` (that flag belongs to the desktop binary), and it
+# needs no sudo wrapper and no passwordless sudoers rule because this unit runs
+# as root.
+ExecStart=/usr/bin/blocker resume
+# The recovery command starts a detached watcher and exits. Without this,
+# systemd would stop every remaining process in the unit's cgroup, which would
+# kill the watcher it just restored.
+KillMode=process
+TimeoutStartSec=60
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

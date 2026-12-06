@@ -477,19 +477,23 @@ pub fn strip_block(content: &str) -> io::Result<String> {
 
 /// Remove the Blocker managed section from the hosts file if present.
 ///
-/// This is used when rolling back an expired session: the transaction backup
-/// may contain the expired session's managed section, which should be stripped
-/// to leave a completely clean hosts file.
-///
-/// Uses the lenient parser so that unrelated lines and their line endings are
-/// preserved. If the file cannot be read or written, an error is returned.
+/// This runs during automatic recovery, so it uses exactly the same strict
+/// parser and checked atomic writer as arming and lifting a block: ownership,
+/// group, permissions, symbolic-link checks, external-change detection and the
+/// recovery backup are all handled by [`write_hosts_checked`]. It is not a
+/// generic metadata write, and it never repairs damaged markers — that is
+/// `blocker repair`'s job, and doing it automatically could discard lines it
+/// cannot attribute.
 pub fn strip_managed_section() -> io::Result<()> {
-    let content = fs::read_to_string(paths::hosts_path())?;
-    let stripped = strip_block_lenient(&content);
-    if stripped == content {
+    let target = paths::hosts_path();
+    let content = fs::read_to_string(&target)?;
+    let base = strip_block(&content)?;
+    if base == content {
         return Ok(());
     }
-    crate::hosts::write_public_file(&paths::hosts_path(), stripped.as_bytes())
+    write_hosts_checked(&base, Purpose::Restore, &base, &content)?;
+    flush_dns_cache();
+    Ok(())
 }
 
 /// Deliberate, lossy recovery used only by `blocker repair`. It removes every
@@ -529,7 +533,13 @@ pub(crate) fn render_managed(base: &str, mode: Mode, domains: &[String], eol: &s
 
 /// Return the marker-delimited Blocker section (markers included), if the file
 /// has one. Used to carry the previous session's block over a concurrent edit.
-pub(crate) fn extract_managed_section(content: &str) -> Option<String> {
+///
+/// The layout is validated with the strict parser first: recovery must refuse to
+/// guess which lines belonged to Blocker when the markers are damaged.
+pub(crate) fn extract_managed_section(content: &str) -> io::Result<Option<String>> {
+    if parse_managed(content)?.sections == 0 {
+        return Ok(None);
+    }
     let mut out = String::new();
     let mut inside = false;
     for line in content.split_inclusive('\n') {
@@ -541,10 +551,10 @@ pub(crate) fn extract_managed_section(content: &str) -> Option<String> {
             out.push_str(line);
         }
         if inside && trimmed == END_MARKER {
-            return Some(out);
+            return Ok(Some(out));
         }
     }
-    None
+    Ok(None)
 }
 
 fn malformed(line: usize, reason: &str) -> io::Error {
@@ -802,37 +812,99 @@ fn restore_owner(path: &Path, meta: &fs::Metadata) {
 #[cfg(not(unix))]
 fn restore_owner(_path: &Path, _meta: &fs::Metadata) {}
 
+/// Resolve a system tool through trusted absolute directories instead of the
+/// inherited `PATH`, so a hostile `PATH` entry cannot hijack a privileged
+/// operation.
+pub(crate) fn trusted_command(name: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            let candidate = PathBuf::from(dir).join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let candidate = root.join("System32").join(format!("{name}.exe"));
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(name)
+}
+
+/// Run a system tool with a bounded wait, using its trusted absolute path.
+fn run_trusted(name: &str, args: &[&str]) {
+    #[cfg(any(unix, windows))]
+    {
+        use std::process::Stdio;
+
+        let mut child = match std::process::Command::new(trusted_command(name))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => return,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (name, args);
+    }
+}
+
 /// Best-effort DNS cache flush so hosts-file changes take effect immediately.
 pub fn flush_dns_cache() {
+    // Tests must never touch the real resolver cache.
+    #[cfg(all(debug_assertions, feature = "test-overrides"))]
+    if std::env::var_os("BLOCKER_SKIP_DNS_FLUSH").is_some() {
+        return;
+    }
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("resolvectl")
-            .arg("flush-caches")
-            .output();
-        let _ = std::process::Command::new("systemd-resolve")
-            .arg("--flush-caches")
-            .output();
+        run_trusted("resolvectl", &["flush-caches"]);
+        run_trusted("systemd-resolve", &["--flush-caches"]);
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("dscacheutil")
-            .arg("-flushcache")
-            .output();
-        let _ = std::process::Command::new("killall")
-            .args(["-HUP", "mDNSResponder"])
-            .output();
+        run_trusted("dscacheutil", &["-flushcache"]);
+        run_trusted("killall", &["-HUP", "mDNSResponder"]);
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("ipconfig")
-            .arg("/flushdns")
-            .output();
+        run_trusted("ipconfig", &["/flushdns"]);
     }
 }
 
 /// Restore exact hosts-file bytes captured by a transaction journal, bypassing
 /// marker parsing. The caller already holds the exclusive lock.
 pub(crate) fn restore_hosts_content(content: &str) -> io::Result<()> {
+    #[cfg(all(debug_assertions, feature = "test-overrides"))]
+    if std::env::var_os("BLOCKER_FAIL_HOSTS_RESTORE").is_some() {
+        return Err(io::Error::other("injected hosts-restore failure"));
+    }
     let target = paths::hosts_path();
     if fs::symlink_metadata(&target)
         .map(|meta| meta.file_type().is_symlink())

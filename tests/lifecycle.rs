@@ -18,12 +18,13 @@ use std::time::{Duration, Instant};
 
 use blocker::lock::ExclusiveLock;
 use blocker::{
-    Mode, SessionPhase, StartupState, WatchOutcome, WatcherControl, apply, arm_block,
-    arm_block_reusing, arm_block_with_deadline, check_passphrase_and_disarm_for, clean_block,
-    current_session_id, disarm_block, existing_block_satisfies, finalize_transaction, is_blocked,
-    latest_repair_backup, load_journal_for_tests, mark_watcher_ready_for_tests,
-    migrate_legacy_state, normalize_domain, reconcile_startup, recovery_error, repair_block,
-    restore_repair_backup, rollback_and_restore_watcher, rollback_and_restore_watcher_for_tests,
+    Mode, ProcessWatcherLauncher, RecoveryOutcome, SessionPhase, StartupState, WatchOutcome,
+    WatcherControl, WatcherLauncher, apply, arm_block, arm_block_reusing, arm_block_with_deadline,
+    check_passphrase_and_disarm_for, clean_block, current_session_id, disarm_block,
+    existing_block_satisfies, finalize_transaction, is_blocked, latest_repair_backup,
+    load_journal_for_tests, mark_watcher_ready_for_tests, migrate_legacy_state, normalize_domain,
+    reconcile_startup, recovery_error, repair_block, restore_repair_backup,
+    rollback_and_restore_watcher, rollback_and_restore_watcher_with_timeout,
     rollback_transaction_for_session, session_snapshot, session_view, strip_block,
     wait_unlock_controlled, watcher_is_ready,
 };
@@ -57,7 +58,10 @@ impl Sandbox {
         unsafe {
             std::env::set_var("BLOCKER_HOSTS_PATH", &hosts);
             std::env::set_var("BLOCKER_STATE_DIR", &state);
+            // Never touch the real resolver cache from an automated run.
+            std::env::set_var("BLOCKER_SKIP_DNS_FLUSH", "1");
         }
+        clear_fault_injections();
 
         let sandbox = Self {
             root,
@@ -99,11 +103,36 @@ fn restrict_permissions(path: &std::path::Path) {
 #[cfg(not(unix))]
 fn restrict_permissions(_path: &std::path::Path) {}
 
+/// Every fault-injection switch this suite can set. They are cleared before and
+/// after each test, so a panicking test cannot leak one into the next.
+const FAULT_SWITCHES: &[&str] = &[
+    "BLOCKER_FAIL_SESSION_COMMIT",
+    "BLOCKER_FAIL_BEFORE_WATCHER",
+    "BLOCKER_FAIL_WATCHER_SPAWN",
+    "BLOCKER_FAIL_COMMIT_STATUS",
+    "BLOCKER_FAIL_COMMIT_MARKER",
+    "BLOCKER_FAIL_JOURNAL_CLEANUP",
+    "BLOCKER_FAIL_HOSTS_RESTORE",
+    "BLOCKER_FAIL_SESSION_REMOVE",
+    "BLOCKER_FAIL_STATUS_REMOVE",
+    "BLOCKER_INJECT_EXTERNAL_HOSTS_EDIT",
+];
+
+fn clear_fault_injections() {
+    for key in FAULT_SWITCHES {
+        // SAFETY: every test in this binary holds GUARD, so no other thread in
+        // this process reads these variables concurrently.
+        unsafe { std::env::remove_var(key) };
+    }
+}
+
 impl Drop for Sandbox {
     fn drop(&mut self) {
+        clear_fault_injections();
         unsafe {
             std::env::remove_var("BLOCKER_HOSTS_PATH");
             std::env::remove_var("BLOCKER_STATE_DIR");
+            std::env::remove_var("BLOCKER_SKIP_DNS_FLUSH");
         }
         let _ = fs::remove_dir_all(&self.root);
     }
@@ -1025,11 +1054,6 @@ fn watcher_a_restored_after_watcher_b_failure() {
     let session_b = load_journal_for_tests()
         .expect("journal must exist")
         .expect("journal present");
-    eprintln!("Journal session B: {}", session_b);
-    eprintln!("Hosts before watcher A observes: {}", sandbox.read());
-    let tx_hosts =
-        fs::read_to_string(sandbox.state.join("transaction.hosts.bak")).expect("tx hosts bak");
-    eprintln!("Transaction hosts backup: {}", tx_hosts);
 
     // Watcher A will observe this on its next iteration and terminate.
     let outcome_a = done_a_rx
@@ -1045,29 +1069,44 @@ fn watcher_a_restored_after_watcher_b_failure() {
     );
     handle_a.join().expect("join watcher A");
 
-    // Now the transaction journal still exists with session B. We call
-    // rollback_and_restore_watcher_for_tests for session B (the failed session),
-    // which will roll back to session A and restart its watcher.
-    let control = WatcherControl::without_focus_page(Some(Duration::from_secs(30)));
-    let outcome = rollback_and_restore_watcher_for_tests(&session_b, control)
-        .expect("rollback and restore watcher");
-    eprintln!(
-        "Rollback outcome: rolled_back={}, previous_session={:?}",
-        outcome.rolled_back, outcome.previous_session
-    );
-    eprintln!("Hosts after rollback (sandbox.read): {}", sandbox.read());
-    let direct_read = fs::read_to_string(&sandbox.hosts).expect("direct read");
-    eprintln!("Hosts after rollback (direct read): {}", direct_read);
+    // Now the transaction journal still exists with session B. The production
+    // rollback runs unchanged; only the "start a watcher process" substitution is
+    // replaced, so this exercises the real algorithm.
+    let launcher = RecordingLauncher::ready(Duration::from_secs(30));
+    let outcome =
+        rollback_and_restore_watcher(&session_b, &launcher).expect("rollback and restore watcher");
     assert!(outcome.rolled_back);
     assert_eq!(outcome.previous_session, Some(session_a.clone()));
-
-    // The test-only function waits for readiness internally.
+    assert_eq!(
+        outcome.recovery,
+        RecoveryOutcome::Restored {
+            session: session_a.clone(),
+            watcher_restarted: true,
+        },
+        "a live restored watcher must be reported as such"
+    );
+    let commands = launcher.spawned();
+    assert_eq!(commands.len(), 1, "exactly one watcher must be restarted");
+    assert_eq!(
+        commands[0].1.last().map(String::as_str),
+        Some(session_a.as_str())
+    );
     assert!(
         watcher_is_ready(&session_a),
         "restored watcher for session A must be ready"
     );
-    eprintln!("Recovery error: {:?}", recovery_error());
-    eprintln!("Hosts after watcher ready: {}", sandbox.read());
+
+    // The restored session must be visible to the unprivileged GUI again.
+    let published = session_view();
+    assert_eq!(published.session_id, session_a);
+    assert_eq!(published.phase, SessionPhase::Active);
+    assert!(
+        published.watcher_ready,
+        "the status must report the live watcher"
+    );
+    assert!(!published.pending);
+    assert!(!published.recovery_required);
+    assert_eq!(recovery_error(), None);
 
     // Session A's hosts entries must be present.
     assert!(
@@ -1103,6 +1142,10 @@ fn watcher_a_restored_after_watcher_b_failure() {
         !sandbox.state.join("transaction.json").exists(),
         "no transaction must remain"
     );
+
+    // Every worker started by the recovery path must terminate before the
+    // sandbox is destroyed.
+    assert_eq!(launcher.stop_and_join(), vec![WatchOutcome::Finished]);
 }
 
 /// Test that when the previous session has expired during replacement,
@@ -1235,12 +1278,20 @@ fn previous_session_expires_during_replacement() {
     let session_b = load_journal_for_tests()
         .expect("journal must exist")
         .expect("journal present");
-    let outcome = rollback_and_restore_watcher(&session_b).expect("rollback and restore watcher");
-    eprintln!(
-        "Rollback outcome: rolled_back={}, previous_session={:?}",
-        outcome.rolled_back, outcome.previous_session
+    let launcher = RecordingLauncher::ready(Duration::from_secs(5));
+    let outcome =
+        rollback_and_restore_watcher(&session_b, &launcher).expect("rollback and restore watcher");
+    assert_eq!(
+        outcome.recovery,
+        RecoveryOutcome::ExpiredSessionCleared,
+        "an expired previous session must be reported as removed"
     );
-    eprintln!("Hosts after rollback: {}", sandbox.read());
+    assert_eq!(outcome.previous_session, None);
+    assert!(
+        launcher.spawned().is_empty(),
+        "an expired session must not get a watcher"
+    );
+    assert!(launcher.stop_and_join().is_empty());
 
     // Verify the hosts file is clean (session A's expired entries stripped).
     assert_eq!(
@@ -1253,4 +1304,432 @@ fn previous_session_expires_during_replacement() {
         !sandbox.state.join("transaction.json").exists(),
         "no transaction must remain"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1.4: the recovery suite drives the production algorithm with an
+// injected launcher. Only "start a watcher process" is substituted; the
+// rollback, readiness, status publication and outcome reporting are the real
+// code paths, so a wrong production command line cannot hide behind a test-only
+// copy of the algorithm.
+// ---------------------------------------------------------------------------
+
+struct RecordingLauncher {
+    /// Every `(program, arguments)` the recovery path would have executed.
+    spawned: Mutex<Vec<(PathBuf, Vec<String>)>>,
+    /// Workers started for the recovery path; every one is joined before the
+    /// sandbox is destroyed.
+    workers: Mutex<Vec<std::thread::JoinHandle<WatchOutcome>>>,
+    control: WatcherControl,
+    /// Session whose watcher must fail to start.
+    fail_for: Option<String>,
+    /// Start a worker that never reaches its polling loop (readiness timeout).
+    stall: bool,
+}
+
+impl RecordingLauncher {
+    fn ready(bound: Duration) -> Self {
+        Self {
+            spawned: Mutex::new(Vec::new()),
+            workers: Mutex::new(Vec::new()),
+            control: WatcherControl::without_focus_page(Some(bound)),
+            fail_for: None,
+            stall: false,
+        }
+    }
+
+    fn failing_for(session: &str) -> Self {
+        Self {
+            fail_for: Some(session.to_string()),
+            ..Self::ready(Duration::from_secs(5))
+        }
+    }
+
+    fn stalling() -> Self {
+        Self {
+            stall: true,
+            ..Self::ready(Duration::from_secs(5))
+        }
+    }
+
+    fn spawned(&self) -> Vec<(PathBuf, Vec<String>)> {
+        self.spawned
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Stop every worker and join it. A test must call this before its sandbox
+    /// goes away, so no thread ever outlives the state directory it uses.
+    fn stop_and_join(&self) -> Vec<WatchOutcome> {
+        self.control.stop();
+        let handles: Vec<_> = self
+            .workers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .drain(..)
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("join watcher worker"))
+            .collect()
+    }
+}
+
+impl WatcherLauncher for RecordingLauncher {
+    fn command_line(&self, session: &str) -> (PathBuf, Vec<String>) {
+        // Mirrors the CLI's real command line, so an inspection of it is
+        // meaningful even in the dependency-injected path.
+        (
+            PathBuf::from("/usr/bin/blocker"),
+            vec!["wait-unlock".to_string(), session.to_string()],
+        )
+    }
+
+    fn spawn(&self, session: &str) -> std::io::Result<()> {
+        self.spawned
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(self.command_line(session));
+        if self.fail_for.as_deref() == Some(session) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "injected watcher launch failure",
+            ));
+        }
+        let control = self.control.clone();
+        let session_id = session.to_string();
+        let stall = self.stall;
+        let handle = std::thread::spawn(move || {
+            if stall {
+                while !control.stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                return WatchOutcome::Stopped;
+            }
+            wait_unlock_controlled(Some(session_id), control)
+        });
+        self.workers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(handle);
+        Ok(())
+    }
+}
+
+/// Arm a replacement session whose watcher is never started, leaving the real
+/// transaction journal behind exactly as a watcher-startup crash would.
+fn replacement_without_watcher() -> String {
+    // SAFETY: every test in this binary holds GUARD.
+    unsafe { std::env::set_var("BLOCKER_FAIL_WATCHER_SPAWN", "1") };
+    let result = arm_block_with_deadline(3600, None, &domains(&["reddit.com"]), Mode::Blacklist);
+    unsafe { std::env::remove_var("BLOCKER_FAIL_WATCHER_SPAWN") };
+    assert!(
+        result.is_err(),
+        "the injected watcher-startup failure must be reported"
+    );
+    load_journal_for_tests()
+        .expect("journal readable")
+        .expect("journal present")
+}
+
+#[test]
+fn cli_and_desktop_watchers_use_their_own_command_lines() {
+    // The CLI subcommand is `wait-unlock`.
+    let (exe, args) = ProcessWatcherLauncher::cli().command_line("session-1");
+    assert_eq!(exe, blocker::current_exe());
+    assert_eq!(args, vec!["wait-unlock", "session-1"]);
+
+    // The desktop binary only starts its watcher behind `--elevated`; anything
+    // else would run ordinary Tauri initialisation and open the GUI instead.
+    let (exe, args) = ProcessWatcherLauncher::desktop().command_line("session-1");
+    assert_eq!(exe, blocker::current_exe());
+    assert_eq!(args, vec!["--elevated", "wait", "session-1"]);
+    assert!(
+        !args.iter().any(|arg| arg == "wait-unlock"),
+        "the desktop binary does not understand the CLI's subcommand"
+    );
+}
+
+#[test]
+fn rollback_without_a_restartable_watcher_reports_pending_recovery() {
+    let sandbox = Sandbox::new("rollback-pending-watcher");
+    let session_a = arm_block(600, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm A");
+    let session_b = replacement_without_watcher();
+
+    let launcher = RecordingLauncher::failing_for(&session_a);
+    let outcome = rollback_and_restore_watcher(&session_b, &launcher).expect("rollback");
+
+    assert!(outcome.rolled_back);
+    assert_eq!(
+        outcome.previous_session.as_deref(),
+        Some(session_a.as_str())
+    );
+    match &outcome.recovery {
+        RecoveryOutcome::RestoredRecoveryPending { session, reason } => {
+            assert_eq!(session, &session_a);
+            assert!(reason.contains("could not be started"), "{reason}");
+        }
+        other => panic!("expected pending recovery, got {other:?}"),
+    }
+    assert!(
+        !outcome.recovery.is_healthy(),
+        "a session without a watcher must never be reported as restored"
+    );
+    assert!(sandbox.read().contains("youtube.com"));
+    assert!(!sandbox.read().contains("reddit.com"));
+    assert!(
+        !sandbox.state.join("transaction.json").exists(),
+        "the rollback itself completed"
+    );
+
+    let published = session_view();
+    assert_eq!(published.session_id, session_a);
+    assert!(
+        published.recovery_required,
+        "the GUI must be told recovery is pending"
+    );
+    assert!(!published.watcher_ready);
+    assert!(recovery_error().unwrap_or_default().contains(&session_a));
+    assert!(launcher.stop_and_join().is_empty());
+}
+
+#[test]
+fn rollback_times_out_when_the_restored_watcher_never_confirms_readiness() {
+    let sandbox = Sandbox::new("rollback-readiness-timeout");
+    let session_a = arm_block(600, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm A");
+    let session_b = replacement_without_watcher();
+
+    let launcher = RecordingLauncher::stalling();
+    let outcome = rollback_and_restore_watcher_with_timeout(
+        &session_b,
+        &launcher,
+        Duration::from_millis(300),
+    )
+    .expect("rollback");
+
+    match &outcome.recovery {
+        RecoveryOutcome::RestoredRecoveryPending { session, reason } => {
+            assert_eq!(session, &session_a);
+            assert!(reason.contains("did not confirm readiness"), "{reason}");
+        }
+        other => panic!("expected a readiness timeout, got {other:?}"),
+    }
+    assert_eq!(launcher.spawned().len(), 1);
+    assert_eq!(launcher.stop_and_join(), vec![WatchOutcome::Stopped]);
+    assert!(sandbox.read().contains("youtube.com"));
+}
+
+#[test]
+fn a_newer_session_is_never_overwritten_by_a_pending_recovery() {
+    let sandbox = Sandbox::new("pending-recovery-newer-session");
+    let session_a = arm_block(600, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm A");
+    let session_b = replacement_without_watcher();
+
+    let launcher = RecordingLauncher::failing_for(&session_a);
+    let pending = rollback_and_restore_watcher(&session_b, &launcher).expect("rollback");
+    assert!(!pending.recovery.is_healthy());
+
+    // A newer session replaces the restored one while recovery is still pending.
+    let session_c = arm_block(600, &domains(&["news.com"]), Mode::Blacklist).expect("arm C");
+
+    // A stale helper retrying the old rollback must not touch the new session.
+    let stale = rollback_and_restore_watcher(&session_b, &launcher).expect("stale retry");
+    assert_eq!(stale.recovery, RecoveryOutcome::NothingToRollBack);
+
+    let published = session_view();
+    assert_eq!(published.session_id, session_c);
+    assert!(!published.recovery_required);
+    assert!(sandbox.read().contains("news.com"));
+    assert!(!sandbox.read().contains("youtube.com"));
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2.1/2.3: expired-session cleanup keeps its recovery material.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hosts_restore_failure_during_expired_cleanup_keeps_recovery_material() {
+    let sandbox = Sandbox::new("expired-hosts-restore-failure");
+    let _session_a = arm_block(1, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm A");
+    std::thread::sleep(Duration::from_millis(1200));
+    let session_b = replacement_without_watcher();
+
+    // SAFETY: every test in this binary holds GUARD.
+    unsafe { std::env::set_var("BLOCKER_FAIL_HOSTS_RESTORE", "1") };
+    let launcher = RecordingLauncher::ready(Duration::from_secs(2));
+    let outcome = rollback_and_restore_watcher(&session_b, &launcher).expect("rollback");
+    unsafe { std::env::remove_var("BLOCKER_FAIL_HOSTS_RESTORE") };
+
+    assert!(!outcome.rolled_back);
+    assert!(
+        matches!(outcome.recovery, RecoveryOutcome::RollbackFailed { .. }),
+        "{:?}",
+        outcome.recovery
+    );
+    assert!(
+        sandbox.state.join("transaction.json").exists(),
+        "the journal must survive a failed hosts restore"
+    );
+    assert_eq!(
+        current_session_id(),
+        Some(session_b),
+        "metadata must never be deleted while its hosts entries are still installed"
+    );
+    assert!(is_blocked(), "the block is still installed and still owned");
+    assert!(
+        recovery_error().unwrap_or_default().contains("hosts"),
+        "the failure must be reported"
+    );
+}
+
+#[test]
+fn malformed_markers_during_rollback_are_a_conflict_not_a_lossy_repair() {
+    let sandbox = Sandbox::new("rollback-malformed-markers");
+    let _session_a = arm_block(600, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm A");
+    let session_b = replacement_without_watcher();
+
+    let damaged = "127.0.0.1 localhost\n# BLOCKER START\n127.0.0.1 reddit.com\n".to_string();
+    sandbox.write(&damaged);
+
+    let launcher = RecordingLauncher::ready(Duration::from_secs(2));
+    let outcome = rollback_and_restore_watcher(&session_b, &launcher).expect("rollback");
+
+    assert!(
+        matches!(outcome.recovery, RecoveryOutcome::RecoveryConflict { .. }),
+        "{:?}",
+        outcome.recovery
+    );
+    assert_eq!(
+        sandbox.read(),
+        damaged,
+        "automatic recovery must not rewrite a hosts file it cannot parse"
+    );
+    assert!(sandbox.state.join("transaction.json").exists());
+    assert_eq!(current_session_id(), Some(session_b));
+    assert!(recovery_error().is_some());
+}
+
+#[test]
+fn expired_cleanup_is_repeatable_after_a_status_removal_failure() {
+    let sandbox = Sandbox::new("expired-status-removal-failure");
+    let _session_a = arm_block(1, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm A");
+    std::thread::sleep(Duration::from_millis(1200));
+    let session_b = replacement_without_watcher();
+
+    // SAFETY: every test in this binary holds GUARD.
+    unsafe { std::env::set_var("BLOCKER_FAIL_STATUS_REMOVE", "1") };
+    let launcher = RecordingLauncher::ready(Duration::from_secs(2));
+    let outcome = rollback_and_restore_watcher(&session_b, &launcher).expect("rollback");
+    unsafe { std::env::remove_var("BLOCKER_FAIL_STATUS_REMOVE") };
+
+    assert!(
+        !outcome.rolled_back,
+        "an incomplete cleanup is not a rollback"
+    );
+    assert!(matches!(
+        outcome.recovery,
+        RecoveryOutcome::RollbackFailed { .. }
+    ));
+    assert_eq!(
+        sandbox.read(),
+        ORIGINAL,
+        "the hosts file itself is already clean"
+    );
+    assert!(sandbox.state.join("transaction.json").exists());
+
+    // Retrying finishes the cleanup without touching the hosts file again.
+    let retry = rollback_and_restore_watcher(&session_b, &launcher).expect("retry");
+    assert!(retry.rolled_back);
+    assert_eq!(retry.recovery, RecoveryOutcome::ExpiredSessionCleared);
+    assert!(!sandbox.state.join("transaction.json").exists());
+    assert_eq!(recovery_error(), None);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: commit-point ordering and stale finalisers.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn failed_status_publication_keeps_the_transaction_recoverable() {
+    let sandbox = Sandbox::new("commit-status-failure");
+    let session = arm_block_with_deadline(600, None, &domains(&["youtube.com"]), Mode::Blacklist)
+        .expect("arm");
+    mark_watcher_ready_for_tests(&session);
+
+    // SAFETY: every test in this binary holds GUARD.
+    unsafe { std::env::set_var("BLOCKER_FAIL_COMMIT_STATUS", "1") };
+    let result = finalize_transaction(&session);
+    unsafe { std::env::remove_var("BLOCKER_FAIL_COMMIT_STATUS") };
+
+    assert!(result.is_err(), "a failed status publication must fail");
+    assert!(
+        sandbox.state.join("transaction.json").exists(),
+        "rollback material must survive a pre-commit failure"
+    );
+    assert_eq!(current_session_id(), Some(session.clone()));
+
+    // The caller can still roll the uncommitted block back cleanly.
+    let launcher = RecordingLauncher::ready(Duration::from_secs(2));
+    let outcome = rollback_and_restore_watcher(&session, &launcher).expect("rollback");
+    assert!(outcome.rolled_back);
+    assert_eq!(outcome.recovery, RecoveryOutcome::NothingToRollBack);
+    assert!(!is_blocked());
+    assert_eq!(sandbox.read(), ORIGINAL);
+    assert!(!sandbox.state.join("transaction.json").exists());
+}
+
+#[test]
+fn post_commit_cleanup_failure_never_rolls_the_session_back() {
+    let sandbox = Sandbox::new("commit-cleanup-failure");
+    let session = arm_block_with_deadline(600, None, &domains(&["youtube.com"]), Mode::Blacklist)
+        .expect("arm");
+    mark_watcher_ready_for_tests(&session);
+
+    // SAFETY: every test in this binary holds GUARD.
+    unsafe { std::env::set_var("BLOCKER_FAIL_JOURNAL_CLEANUP", "1") };
+    let committed = finalize_transaction(&session);
+    unsafe { std::env::remove_var("BLOCKER_FAIL_JOURNAL_CLEANUP") };
+
+    assert!(committed.expect("commit"));
+    assert!(
+        recovery_error().unwrap_or_default().contains("cleanup"),
+        "a post-commit cleanup failure must be reported"
+    );
+    assert!(sandbox.state.join("transaction.json").exists());
+
+    // Startup reconciliation finishes the cleanup instead of rolling back.
+    let state = reconcile_startup().expect("reconcile");
+    assert_eq!(
+        state,
+        StartupState::Active {
+            session: session.clone(),
+            watcher_missing: false,
+        }
+    );
+    assert!(
+        is_blocked(),
+        "a committed session must never be rolled back"
+    );
+    assert_eq!(current_session_id(), Some(session));
+    assert!(!sandbox.state.join("transaction.json").exists());
+}
+
+#[test]
+fn a_stale_helper_cannot_finalise_a_newer_transaction() {
+    let sandbox = Sandbox::new("stale-finaliser");
+    let session_c = arm_block_with_deadline(600, None, &domains(&["youtube.com"]), Mode::Blacklist)
+        .expect("arm C");
+    mark_watcher_ready_for_tests(&session_c);
+    assert!(finalize_transaction(&session_c).expect("commit C"));
+
+    let session_d = arm_block_with_deadline(600, None, &domains(&["news.com"]), Mode::Blacklist)
+        .expect("arm D");
+
+    assert!(
+        !finalize_transaction(&session_c).expect("stale finaliser"),
+        "an older session must not finalise a newer transaction"
+    );
+    assert_eq!(load_journal_for_tests().expect("journal"), Some(session_d));
+    assert!(sandbox.read().contains("news.com"));
 }

@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 use crate::hosts::{Mode, apply, canonicalize_domains, clean_block};
 use crate::lock::ExclusiveLock;
 use crate::paths;
+use crate::watcher::{
+    ProcessWatcherLauncher, READY_TIMEOUT, RecoveryOutcome, RollbackFailure, RolledBack,
+    RolledBackState, WatcherLauncher,
+};
 
 /// Default keystrokes needed to lift a block early, shared by the CLI and the GUI.
 pub const PASSPHRASE_LEN: u16 = 10000;
@@ -130,6 +134,10 @@ impl SessionState {
     /// claims success while the deadline file survives would leave an
     /// unmanaged block behind after the next reconciliation.
     pub(crate) fn remove_atomic() -> io::Result<()> {
+        #[cfg(all(debug_assertions, feature = "test-overrides"))]
+        if std::env::var_os("BLOCKER_FAIL_SESSION_REMOVE").is_some() {
+            return Err(io::Error::other("injected session-state removal failure"));
+        }
         for path in [Self::path(), Self::backup_path()] {
             match fs::remove_file(&path) {
                 Ok(()) => {}
@@ -216,6 +224,10 @@ impl PublicStatus {
     }
 
     fn remove() -> io::Result<()> {
+        #[cfg(all(debug_assertions, feature = "test-overrides"))]
+        if std::env::var_os("BLOCKER_FAIL_STATUS_REMOVE").is_some() {
+            return Err(io::Error::other("injected status-removal failure"));
+        }
         match fs::remove_file(paths::status_path()) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -558,7 +570,7 @@ pub fn reconcile_startup() -> io::Result<StartupState> {
 
     match recover_interrupted_transaction_locked()? {
         Recovery::AwaitingWatcher(session) => return Ok(StartupState::AwaitingWatcher(session)),
-        Recovery::RolledBack | Recovery::None => {}
+        Recovery::RolledBack | Recovery::Committed | Recovery::None => {}
     }
 
     if !crate::hosts::is_blocked() {
@@ -737,6 +749,9 @@ enum TxStage {
     StateCommitted,
     /// Everything is committed except watcher readiness.
     AwaitingWatcher,
+    /// The durable commit point was reached: the session is authoritative and
+    /// may never be rolled back again. Only idempotent cleanup remains.
+    Committed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -824,12 +839,25 @@ fn sync_state_dir() {
     }
 }
 
-/// Delete the journal and its rollback material. An error is reported: a
-/// journal that survives a "successful" completion would be replayed later.
+/// Delete the journal and its rollback material.
+///
+/// The journal is the only file that triggers recovery, so it is removed first:
+/// a crash after this point cannot replay an obsolete transaction, and a crash
+/// before it leaves every rollback file intact. Each step ignores "not found",
+/// so a partially completed cleanup can be repeated safely. An error is
+/// reported rather than swallowed, because a surviving journal of a *committed*
+/// session would otherwise be reconciled again.
 fn clear_transaction_files() -> io::Result<()> {
     let mut failures = Vec::new();
+
+    match fs::remove_file(paths::transaction_path()) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => failures.push(format!("{}: {error}", paths::transaction_path().display())),
+    }
+    sync_state_dir();
+
     for path in [
-        paths::transaction_path(),
         paths::transaction_hosts_path(),
         paths::transaction_domains_path(),
     ] {
@@ -840,6 +868,7 @@ fn clear_transaction_files() -> io::Result<()> {
         }
     }
     sync_state_dir();
+
     if failures.is_empty() {
         Ok(())
     } else {
@@ -912,21 +941,38 @@ fn expected_transaction_hosts(previous: &str, state: &SessionState) -> io::Resul
 
 /// Copy a hosts file that changed underneath a transaction so the external edits
 /// survive for inspection even though Blocker reconciles them.
-fn preserve_conflict_copy(current: &str) -> Option<PathBuf> {
+///
+/// The caller aborts the rollback when this fails: continuing would destroy the
+/// only record of edits somebody else made.
+fn preserve_conflict_copy(current: &str) -> io::Result<PathBuf> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let path = paths::state_dir().join(format!("transaction.conflict.{stamp}.bak"));
-    match crate::hosts::write_private_file(&path, current.as_bytes()) {
-        Ok(()) => Some(path),
-        Err(error) => {
-            record_recovery_error(&format!(
-                "Could not preserve a copy of the externally changed hosts file: {error}"
-            ));
-            None
-        }
-    }
+    crate::hosts::write_private_file(&path, current.as_bytes())?;
+    Ok(path)
+}
+
+/// How a rollback's hosts-file restore was resolved.
+#[derive(Debug)]
+enum RestoreKind {
+    /// The intended content was written.
+    Restored,
+    /// The file already matched the intended content.
+    Unchanged,
+    /// Someone else's edits were preserved, and a copy of their version was
+    /// saved at this path before the file was rewritten.
+    ConflictReconciled(PathBuf),
+}
+
+/// Build a rollback failure that keeps the journal and records why.
+fn fail_rollback(warnings: &[String], failures: Vec<String>, context: &str) -> RollbackFailure {
+    let mut parts = failures;
+    parts.extend(warnings.iter().cloned());
+    let message = format!("{context} ({})", parts.join("; "));
+    record_recovery_error(&message);
+    RollbackFailure::Failed(message)
 }
 
 /// Restore the pre-transaction hosts file without discarding unrelated edits
@@ -934,67 +980,157 @@ fn preserve_conflict_copy(current: &str) -> Option<PathBuf> {
 ///
 /// * Unchanged since our write: restore the previous bytes exactly.
 /// * Changed by someone else: keep their content, remove only Blocker's managed
-///   section, and re-apply the previous session's section (if it had one). A
-///   full copy of their version is retained beside the journal.
-fn restore_hosts_conflict_aware(previous: &str) -> io::Result<()> {
-    let current = fs::read_to_string(paths::hosts_path())?;
-    let Some(journal) = load_journal()? else {
-        // No journal: fall back to an exact restore of the verified backup.
-        return crate::hosts::restore_hosts_content(previous);
+///   section using the strict parser, and re-apply the previous session's
+///   section when that session still owns the block. A copy of their version is
+///   saved beside the journal before anything is rewritten.
+/// * Damaged markers, or a conflict copy that cannot be saved: nothing is
+///   rewritten and the caller keeps the journal for manual recovery, because a
+///   lossy strip could delete lines Blocker never wrote.
+///
+/// `drop_previous_section` is set when the previous session has expired: its
+/// managed entries must not come back, so the restored content is the strict
+/// base of `previous`.
+fn restore_hosts_conflict_aware(
+    previous: &str,
+    drop_previous_section: bool,
+) -> Result<RestoreKind, RollbackFailure> {
+    let current = fs::read_to_string(paths::hosts_path())
+        .map_err(|error| RollbackFailure::Failed(format!("hosts file: {error}")))?;
+
+    let target = if drop_previous_section {
+        crate::hosts::strip_block(previous).map_err(|error| {
+            RollbackFailure::Conflict(format!(
+                "The previous session's hosts backup has damaged Blocker markers ({error}). Nothing was rewritten; the backup and journal were kept for recovery."
+            ))
+        })?
+    } else {
+        previous.to_string()
     };
 
-    let expected = expected_transaction_hosts(previous, &journal.next_state)?;
-    if current == expected {
-        return crate::hosts::restore_hosts_content(previous);
-    }
-    if current == previous {
-        // The block was never written; there is nothing to undo.
-        return Ok(());
-    }
-
-    let conflict = preserve_conflict_copy(&current);
-    let base = crate::hosts::strip_block_lenient(&current);
-    let restored = match crate::hosts::extract_managed_section(previous) {
-        Some(section) => {
-            let eol = crate::hosts::detect_eol(&current);
-            let mut out = base;
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push_str(eol);
-            }
-            out.push_str(&section);
-            out
+    let expected = match load_journal() {
+        Ok(Some(journal)) => Some(
+            expected_transaction_hosts(previous, &journal.next_state)
+                .map_err(|error| RollbackFailure::Failed(format!("hosts file: {error}")))?,
+        ),
+        Ok(None) => None,
+        Err(error) => {
+            return Err(RollbackFailure::Failed(format!(
+                "transaction journal: {error}"
+            )));
         }
-        None => base,
     };
-    crate::hosts::restore_hosts_content(&restored)?;
 
-    if let Some(path) = conflict {
-        record_recovery_error(&format!(
-            "The hosts file was edited outside Blocker during a failed block. Unrelated edits were preserved and a copy of the changed file was saved at {}.",
-            path.display()
-        ));
+    // The file is either our own write or already the intended content.
+    if current == target {
+        return Ok(RestoreKind::Unchanged);
     }
-    Ok(())
+    if expected.is_some_and(|expected| expected == current) {
+        crate::hosts::restore_hosts_content(&target)
+            .map_err(|error| RollbackFailure::Failed(format!("hosts file: {error}")))?;
+        return Ok(RestoreKind::Restored);
+    }
+    // The replaced block never reached the file. Only an expired previous
+    // session's own section may still need removing.
+    if current == previous {
+        if target == previous {
+            return Ok(RestoreKind::Unchanged);
+        }
+        crate::hosts::restore_hosts_content(&target)
+            .map_err(|error| RollbackFailure::Failed(format!("hosts file: {error}")))?;
+        return Ok(RestoreKind::Restored);
+    }
+
+    // Someone else edited the file. Reconcile strictly instead of inferring the
+    // base with a lossy strip.
+    let mut restored = crate::hosts::strip_block(&current).map_err(|error| {
+        RollbackFailure::Conflict(format!(
+            "The hosts file was edited outside Blocker and its markers are damaged ({error}). Nothing was rewritten; the journal was kept for recovery."
+        ))
+    })?;
+
+    if !drop_previous_section {
+        match crate::hosts::extract_managed_section(previous) {
+            Ok(Some(section)) => {
+                let eol = crate::hosts::detect_eol(&current);
+                if !restored.is_empty() && !restored.ends_with('\n') {
+                    restored.push_str(eol);
+                }
+                restored.push_str(&section);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Err(RollbackFailure::Conflict(format!(
+                    "The hosts backup has damaged Blocker markers ({error}). Nothing was rewritten; the journal was kept for recovery."
+                )));
+            }
+        }
+    }
+
+    let conflict_path = preserve_conflict_copy(&current).map_err(|error| {
+        RollbackFailure::Conflict(format!(
+            "The hosts file was edited outside Blocker and a copy of it could not be saved ({error}). Nothing was rewritten; the journal was kept for recovery."
+        ))
+    })?;
+
+    crate::hosts::restore_hosts_content(&restored)
+        .map_err(|error| RollbackFailure::Failed(format!("hosts file: {error}")))?;
+    Ok(RestoreKind::ConflictReconciled(conflict_path))
 }
 
 /// Restore the files captured by the journal. Assumes the exclusive lock is
-/// already held. On partial failure the journal is kept so the next privileged
-/// operation can retry or surface an explicit recovery-required state.
+/// already held.
 ///
-/// Returns the previous session id when a previous, still-active session was
-/// restored, so its automatic expiry can be re-established.
-fn abort_transaction_locked() -> io::Result<Option<String>> {
-    let Some(journal) = load_journal()? else {
-        return Ok(None);
+/// Order matters, and the journal is what makes it recoverable:
+///
+/// 1. the hosts file is restored and verified (an expired previous session's
+///    own managed section is dropped in the same write), then the DNS cache is
+///    invalidated;
+/// 2. only then is the previous session's metadata restored or removed;
+/// 3. the public status is republished or removed;
+/// 4. only then is the journal and its rollback material deleted.
+///
+/// A failure before step 4 keeps the journal, so the next privileged operation
+/// can retry. Deleting metadata after a failed hosts restore would leave managed
+/// entries installed with nothing able to lift them.
+fn abort_transaction_locked() -> Result<RolledBack, RollbackFailure> {
+    let journal = match load_journal() {
+        Ok(Some(journal)) => journal,
+        Ok(None) => {
+            return Ok(RolledBack {
+                state: RolledBackState::Nothing,
+                warnings: Vec::new(),
+            });
+        }
+        Err(error) => {
+            return Err(RollbackFailure::Failed(format!(
+                "transaction journal: {error}"
+            )));
+        }
     };
 
+    let now = now_secs();
+    let previous = journal.previous_state.clone();
+    let previous_expired = previous
+        .as_ref()
+        .is_some_and(|state| state.unlock_at <= now);
+    let mut warnings: Vec<String> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
 
+    // 1. Hosts file first: nothing else may be touched until it is verified.
     if journal.had_previous_hosts {
         match fs::read_to_string(paths::transaction_hosts_path()) {
-            Ok(previous) => {
-                if let Err(error) = restore_hosts_conflict_aware(&previous) {
-                    failures.push(format!("hosts file: {error}"));
+            Ok(previous_hosts) => {
+                match restore_hosts_conflict_aware(&previous_hosts, previous_expired) {
+                    Ok(RestoreKind::Restored | RestoreKind::Unchanged) => {}
+                    Ok(RestoreKind::ConflictReconciled(path)) => warnings.push(format!(
+                        "The hosts file was edited outside Blocker during a failed block. Unrelated edits were preserved and a copy of the changed file was saved at {}.",
+                        path.display()
+                    )),
+                    Err(RollbackFailure::Conflict(reason)) => {
+                        record_recovery_error(&reason);
+                        return Err(RollbackFailure::Conflict(reason));
+                    }
+                    Err(failure) => failures.push(failure.to_string()),
                 }
             }
             Err(error) => failures.push(format!("hosts backup: {error}")),
@@ -1006,20 +1142,30 @@ fn abort_transaction_locked() -> io::Result<Option<String>> {
             Err(error) => failures.push(format!("remove created hosts file: {error}")),
         }
     }
+    if !failures.is_empty() {
+        return Err(fail_rollback(
+            &warnings,
+            failures,
+            "A failed block could not be rolled back; the transaction journal was kept for recovery",
+        ));
+    }
+    crate::hosts::flush_dns_cache();
 
-    match &journal.previous_state {
-        Some(previous) => {
-            if let Err(error) = previous.write_atomic() {
+    // 2. Session metadata, only after the hosts file is verified clean.
+    match &previous {
+        Some(state) if !previous_expired => {
+            if let Err(error) = state.write_atomic() {
                 failures.push(format!("session state: {error}"));
             }
         }
-        None => {
+        _ => {
             if let Err(error) = SessionState::remove_atomic() {
                 failures.push(format!("remove committed state: {error}"));
             }
         }
     }
 
+    // 3. Domain preferences.
     if journal.had_previous_domains {
         match fs::read(paths::transaction_domains_path()) {
             Ok(content) => {
@@ -1035,64 +1181,48 @@ fn abort_transaction_locked() -> io::Result<Option<String>> {
         let _ = fs::remove_file(paths::domains_path());
     }
 
-    if failures.is_empty() {
-        // The next session never owned the markers; only its own are cleared.
-        clear_watcher_markers(journal.next_state.id());
-        if let Err(error) = clear_transaction_files() {
-            failures.push(format!("transaction journal: {error}"));
+    // 4. Public status: it must never describe a session that no longer exists.
+    let restored = match &previous {
+        Some(state) if !previous_expired => RolledBackState::Restored(state.session_id.clone()),
+        Some(_) => RolledBackState::ExpiredCleared,
+        None => RolledBackState::Nothing,
+    };
+    match (&restored, previous.as_ref()) {
+        (RolledBackState::Restored(_), Some(state)) => {
+            publish_status_best_effort(state, false, watcher_is_ready(state.id()), false);
+        }
+        _ => {
+            if let Err(error) = remove_published_status() {
+                failures.push(format!("public status: {error}"));
+            }
         }
     }
 
     if !failures.is_empty() {
-        let message = format!(
-            "A failed block could not be fully rolled back ({}). The transaction journal was kept for recovery.",
-            failures.join("; ")
-        );
-        record_recovery_error(&message);
-        return Err(io::Error::other(message));
+        return Err(fail_rollback(
+            &warnings,
+            failures,
+            "A failed block could not be fully rolled back; the transaction journal was kept for recovery",
+        ));
     }
 
-    let restored_previous = match &journal.previous_state {
-        Some(previous) => {
-            let now = now_secs();
-            if previous.unlock_at > now {
-                // Previous session is still active: publish it and indicate
-                // that its watcher should be running.
-                publish_status_best_effort(previous, false, watcher_is_ready(previous.id()), false);
-                Some(previous.session_id.clone())
-            } else {
-                // Previous session has expired during replacement. We have
-                // already restored its hosts file (which removes the failed
-                // session's entries), but that backup may still contain the
-                // expired session's managed section. Strip it now so the
-                // hosts file is completely clean, then remove the expired
-                // session's state and publish no active status.
-                if let Err(error) = crate::hosts::strip_managed_section() {
-                    record_recovery_error(&format!(
-                        "Previous session expired during rollback; its managed section could not be stripped: {error}"
-                    ));
-                }
-                if let Err(error) = SessionState::remove_atomic() {
-                    record_recovery_error(&format!(
-                        "Could not remove expired session state: {error}"
-                    ));
-                }
-                if let Err(error) = remove_published_status() {
-                    record_recovery_error(&format!("Could not remove stale status: {error}"));
-                }
-                None
-            }
-        }
-        None => {
-            if let Err(error) = remove_published_status() {
-                record_recovery_error(&format!(
-                    "The stale status record could not be removed: {error}"
-                ));
-            }
-            None
-        }
-    };
-    Ok(restored_previous)
+    // 5. Cleanup. The next session never owned the markers; only its own are
+    // cleared. A journal that cannot be removed is reported but is no longer
+    // needed to recover the block itself.
+    clear_watcher_markers(journal.next_state.id());
+    if let Err(error) = clear_transaction_files() {
+        warnings.push(error.to_string());
+    }
+    // This rollback succeeded, so earlier failure text is stale. Any warnings
+    // from this attempt replace it.
+    clear_recovery_error();
+    if !warnings.is_empty() {
+        record_recovery_error(&warnings.join("; "));
+    }
+    Ok(RolledBack {
+        state: restored,
+        warnings,
+    })
 }
 
 /// Outcome of reconciling a journal left behind by a crash.
@@ -1105,6 +1235,8 @@ pub(crate) enum Recovery {
     /// The session is durable but its watcher never confirmed readiness. The
     /// journal is retained until that watcher takes ownership.
     AwaitingWatcher(String),
+    /// The session reached its durable commit point; only cleanup was pending.
+    Committed,
 }
 
 /// Reconcile a transaction left behind by a crash.
@@ -1120,7 +1252,7 @@ fn recover_interrupted_transaction_locked() -> io::Result<Recovery> {
     };
     match journal.stage {
         TxStage::Prepared | TxStage::HostsWritten => {
-            abort_transaction_locked()?;
+            abort_transaction_locked().map_err(io::Error::from)?;
             Ok(Recovery::RolledBack)
         }
         TxStage::StateCommitted | TxStage::AwaitingWatcher => {
@@ -1128,6 +1260,27 @@ fn recover_interrupted_transaction_locked() -> io::Result<Recovery> {
             crate::hosts::write_private_file(&paths::watcher_pending_path(), session.as_bytes())?;
             publish_status(&journal.next_state, true, watcher_is_ready(&session), true)?;
             Ok(Recovery::AwaitingWatcher(session))
+        }
+        TxStage::Committed => {
+            // Past the commit point the session is authoritative: recovery only
+            // finishes its cleanup and never rolls it back.
+            let session = journal.next_state.id().to_string();
+            if watcher_is_ready(&session) {
+                publish_status(&journal.next_state, false, true, false)?;
+                if let Err(error) = clear_transaction_files() {
+                    record_recovery_error(&format!(
+                        "The committed block was cleaned up incompletely: {error}"
+                    ));
+                }
+                Ok(Recovery::Committed)
+            } else {
+                crate::hosts::write_private_file(
+                    &paths::watcher_pending_path(),
+                    session.as_bytes(),
+                )?;
+                publish_status(&journal.next_state, true, false, true)?;
+                Ok(Recovery::AwaitingWatcher(session))
+            }
         }
     }
 }
@@ -1178,15 +1331,21 @@ fn read_trimmed_u64(path: &Path) -> Option<u64> {
 
 /// Finalise a transaction once its watcher has confirmed readiness.
 ///
-/// Readiness is re-verified here, under the lock, rather than trusted from the
-/// caller: finalising deletes the only rollback material, so a process that
-/// merely spawned a watcher must not be able to commit.
+/// Readiness and ownership are re-verified here, under the lock, rather than
+/// trusted from the caller: a process that merely spawned a watcher, or a stale
+/// helper acting for an older session, must not be able to commit.
+///
+/// The commit point is the `Committed` journal stage. Everything before it can
+/// fail safely: the journal and its rollback material are still intact, so the
+/// caller may roll back. Everything after it is idempotent cleanup, and a
+/// cleanup failure is reported without ever rolling a committed session back.
 pub fn finalize_transaction(session: &str) -> io::Result<bool> {
     let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
     let Some(journal) = load_journal()? else {
         return Ok(false);
     };
     if journal.next_state.id() != session {
+        // Never finalise somebody else's transaction.
         return Ok(false);
     }
     if !matches!(
@@ -1198,7 +1357,29 @@ pub fn finalize_transaction(session: &str) -> io::Result<bool> {
     if !watcher_is_ready(session) {
         return Ok(false);
     }
-    clear_transaction_files()?;
+    // The authoritative record must still be this session: a newer block may
+    // have replaced it while this helper waited for readiness.
+    match SessionState::read_strict()? {
+        Some(state) if state.session_id == session => {}
+        _ => return Ok(false),
+    }
+
+    // Pre-commit: a failure here leaves every rollback file in place.
+    #[cfg(all(debug_assertions, feature = "test-overrides"))]
+    if std::env::var_os("BLOCKER_FAIL_COMMIT_STATUS").is_some() {
+        return Err(io::Error::other("injected status publication failure"));
+    }
+    publish_status(&journal.next_state, false, true, false)?;
+
+    // Durable commit point.
+    #[cfg(all(debug_assertions, feature = "test-overrides"))]
+    if std::env::var_os("BLOCKER_FAIL_COMMIT_MARKER").is_some() {
+        return Err(io::Error::other("injected commit-marker failure"));
+    }
+    update_journal_stage(TxStage::Committed)?;
+
+    // Post-commit: cleanup is repeatable and never undoes the commit.
+    let mut warnings: Vec<String> = Vec::new();
     if fs::read_to_string(paths::watcher_pending_path())
         .map(|value| value.trim() == session)
         .unwrap_or(false)
@@ -1206,25 +1387,42 @@ pub fn finalize_transaction(session: &str) -> io::Result<bool> {
         match fs::remove_file(paths::watcher_pending_path()) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                record_recovery_error(&format!(
-                    "The pending-watcher marker could not be cleared: {error}"
-                ));
-            }
+            Err(error) => warnings.push(format!(
+                "The pending-watcher marker could not be cleared: {error}"
+            )),
         }
     }
-    publish_status(&journal.next_state, false, true, false)?;
+
+    #[cfg(all(debug_assertions, feature = "test-overrides"))]
+    let injected_cleanup_failure = std::env::var_os("BLOCKER_FAIL_JOURNAL_CLEANUP").is_some();
+    #[cfg(not(all(debug_assertions, feature = "test-overrides")))]
+    let injected_cleanup_failure = false;
+
+    if injected_cleanup_failure {
+        warnings.push("injected transaction-journal cleanup failure".to_string());
+    } else if let Err(error) = clear_transaction_files() {
+        warnings.push(error.to_string());
+    }
+
     clear_recovery_error();
+    if !warnings.is_empty() {
+        record_recovery_error(&warnings.join("; "));
+    }
     Ok(true)
 }
 
-/// Detailed result of a rollback, so the caller can re-establish the previous
-/// session's watcher with the exec-arguments its own binary understands.
+/// Detailed result of a rollback, so the caller can report exactly what state
+/// the previous session was left in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RollbackOutcome {
     pub rolled_back: bool,
     /// Previous session restored and still counting down, if any.
     pub previous_session: Option<String>,
+    /// What the rollback achieved, including recovery that is still pending.
+    pub recovery: RecoveryOutcome,
+    /// Non-fatal cleanup problems that must stay visible as recovery
+    /// information (for example an orphaned backup).
+    pub warnings: Vec<String>,
 }
 
 /// Roll back a replacement whose watcher never became ready, restoring the
@@ -1241,16 +1439,47 @@ pub fn rollback_transaction_for_session_detailed(session: &str) -> io::Result<Ro
                 | TxStage::AwaitingWatcher
         )
     {
-        let previous = abort_transaction_locked()?;
-        return Ok(RollbackOutcome {
-            rolled_back: true,
-            previous_session: previous,
+        return Ok(match abort_transaction_locked() {
+            Ok(rolled_back) => {
+                let (previous_session, recovery) = match &rolled_back.state {
+                    RolledBackState::Restored(id) => (
+                        Some(id.clone()),
+                        RecoveryOutcome::RolledBack {
+                            session: id.clone(),
+                        },
+                    ),
+                    RolledBackState::ExpiredCleared => {
+                        (None, RecoveryOutcome::ExpiredSessionCleared)
+                    }
+                    RolledBackState::Nothing => (None, RecoveryOutcome::NothingToRollBack),
+                };
+                RollbackOutcome {
+                    rolled_back: true,
+                    previous_session,
+                    recovery,
+                    warnings: rolled_back.warnings,
+                }
+            }
+            Err(RollbackFailure::Conflict(reason)) => RollbackOutcome {
+                rolled_back: false,
+                previous_session: None,
+                recovery: RecoveryOutcome::RecoveryConflict { reason },
+                warnings: Vec::new(),
+            },
+            Err(RollbackFailure::Failed(reason)) => RollbackOutcome {
+                rolled_back: false,
+                previous_session: None,
+                recovery: RecoveryOutcome::RollbackFailed { reason },
+                warnings: Vec::new(),
+            },
         });
     }
     let rolled_back = rollback_if_session_matches_inner(session)?;
     Ok(RollbackOutcome {
         rolled_back,
         previous_session: None,
+        recovery: RecoveryOutcome::NothingToRollBack,
+        warnings: Vec::new(),
     })
 }
 
@@ -1263,102 +1492,155 @@ pub fn rollback_transaction_for_session(session: &str) -> io::Result<bool> {
 /// Roll back a failed replacement and restore the previous session's ability to
 /// expire automatically, including restarting its watcher if needed.
 ///
-/// This is the shared watcher-aware rollback logic used by both the CLI and the
-/// desktop helper. It ensures that:
-/// - The previous session's hosts entries are restored.
-/// - Its metadata, deadline, and configuration are restored.
-/// - If the previous session is still active, its watcher is confirmed operational
-///   or restarted.
-/// - If the previous session has expired during replacement, its managed hosts
-///   entries are safely removed while preserving unrelated entries.
-/// - Watcher restart failures are reported explicitly.
-/// - Recovery information is preserved when restarting fails.
-/// - A newer unrelated session is never affected.
-pub fn rollback_and_restore_watcher(session: &str) -> io::Result<RollbackOutcome> {
-    let outcome = rollback_transaction_for_session_detailed(session)?;
-    if !outcome.rolled_back {
-        return Ok(outcome);
-    }
-    let Some(ref previous_session) = outcome.previous_session else {
-        // No previous session to restore (either there wasn't one, or it had
-        // already expired and was cleaned up by abort_transaction_locked).
-        return Ok(outcome);
-    };
-
-    // The previous session was restored. Check if its watcher is still running.
-    if watcher_is_ready(previous_session) {
-        // Watcher is already running and healthy.
-        return Ok(outcome);
-    }
-
-    // Watcher is missing. Try to restart it for the restored session.
-    match spawn_watcher(previous_session) {
-        Ok(()) => {
-            // Wait for the watcher to confirm readiness.
-            if wait_for_watcher_ready(previous_session, Duration::from_secs(10)) {
-                // Watcher restarted successfully. Finalize the transaction to
-                // clear the journal and publish the restored session.
-                let _ = finalize_transaction(previous_session);
-            } else {
-                // Watcher didn't become ready in time. Record recovery error.
-                record_recovery_error(&format!(
-                    "Restored session {previous_session} but its watcher did not confirm readiness."
-                ));
-            }
-        }
-        Err(error) => {
-            // Failed to spawn watcher. Record recovery error but keep the
-            // restored session state so manual recovery is possible.
-            record_recovery_error(&format!(
-                "Restored session {previous_session} but could not restart its watcher: {error}"
-            ));
-        }
-    }
-    Ok(outcome)
+/// This is the shared watcher-aware rollback used by the CLI and the desktop
+/// helper; nothing about it is test-specific. The caller injects the launcher
+/// that starts *its own* watcher command line, and the result says exactly what
+/// happened — "restored" is never reported unless the restored watcher is live.
+pub fn rollback_and_restore_watcher(
+    session: &str,
+    launcher: &dyn WatcherLauncher,
+) -> io::Result<RollbackOutcome> {
+    rollback_and_restore_watcher_with_timeout(session, launcher, READY_TIMEOUT)
 }
 
-/// Test-only variant of `rollback_and_restore_watcher` that starts the restored
-/// watcher using `wait_unlock_controlled` directly in a background thread,
-/// avoiding the need to spawn the CLI binary (which doesn't exist in the test
-/// context).
-#[cfg(all(debug_assertions, feature = "test-overrides"))]
-pub fn rollback_and_restore_watcher_for_tests(
+/// Same as [`rollback_and_restore_watcher`] with an explicit readiness bound.
+///
+/// Production uses [`READY_TIMEOUT`]; tests use a short bound to exercise the
+/// timeout path without waiting ten seconds.
+pub fn rollback_and_restore_watcher_with_timeout(
     session: &str,
-    control: WatcherControl,
+    launcher: &dyn WatcherLauncher,
+    ready_timeout: Duration,
 ) -> io::Result<RollbackOutcome> {
     let outcome = rollback_transaction_for_session_detailed(session)?;
     if !outcome.rolled_back {
         return Ok(outcome);
     }
-    let Some(ref previous_session) = outcome.previous_session else {
+    let Some(previous) = outcome.previous_session.clone() else {
+        // No previous session to restore: there was none, or it had already
+        // expired and was removed by the rollback.
         return Ok(outcome);
     };
 
-    // The previous session was restored. Check if its watcher is still running.
-    if watcher_is_ready(previous_session) {
-        return Ok(outcome);
+    let warnings = outcome.warnings.clone();
+    let watcher_restarted = if watcher_is_ready(&previous) {
+        false
+    } else {
+        match launcher.spawn(&previous) {
+            Ok(()) if wait_for_watcher_ready(&previous, ready_timeout) => true,
+            Ok(()) => {
+                return Ok(recovery_pending(
+                    outcome,
+                    &previous,
+                    format!(
+                        "its watcher did not confirm readiness within {}s (started {})",
+                        ready_timeout.as_secs(),
+                        describe_launcher(launcher, &previous)
+                    ),
+                ));
+            }
+            Err(error) => {
+                return Ok(recovery_pending(
+                    outcome,
+                    &previous,
+                    format!(
+                        "its watcher could not be started ({error}; expected {})",
+                        describe_launcher(launcher, &previous)
+                    ),
+                ));
+            }
+        }
+    };
+
+    // Republish the readable status. There is no transaction to finalise: the
+    // rollback already removed the replacement's journal, and the restored
+    // session has none of its own.
+    match publish_restored_session_status(&previous, true, false, &warnings) {
+        Ok(true) => {}
+        Ok(false) => {
+            // A newer session replaced the block while this rollback ran. Its
+            // status is the correct one, so it is left untouched.
+            record_recovery_error(&format!(
+                "Session {previous} was restored by the rollback, but another session now owns the block; its status was left alone."
+            ));
+        }
+        Err(error) => {
+            return Ok(recovery_pending(
+                outcome,
+                &previous,
+                format!("its status could not be published ({error})"),
+            ));
+        }
     }
 
-    // Watcher is missing. Try to restart it using wait_unlock_controlled directly.
-    let handle = spawn_watcher_for_tests(previous_session.to_string(), control);
+    Ok(RollbackOutcome {
+        recovery: RecoveryOutcome::Restored {
+            session: previous,
+            watcher_restarted,
+        },
+        ..outcome
+    })
+}
 
-    // Wait for the watcher to confirm readiness.
-    if wait_for_watcher_ready(previous_session, Duration::from_secs(10)) {
-        // Watcher restarted successfully. Finalize the transaction to
-        // clear the journal and publish the restored session.
-        let _ = finalize_transaction(previous_session);
-    } else {
-        // Watcher didn't become ready in time. Record recovery error.
+/// Describe the exact command that should have started a watcher.
+fn describe_launcher(launcher: &dyn WatcherLauncher, session: &str) -> String {
+    let (exe, args) = launcher.command_line(session);
+    format!("{} {}", exe.display(), args.join(" "))
+}
+
+/// Report a rollback that left the previous session armed but without a verified
+/// watcher: the session stays authoritative, the missing automatic expiry is
+/// recorded, and the GUI is told recovery is required.
+fn recovery_pending(
+    mut outcome: RollbackOutcome,
+    session: &str,
+    reason: String,
+) -> RollbackOutcome {
+    let message = format!(
+        "Session {session} is still armed, but its automatic unlock is not running: {reason}. Restart Blocker (or run its resume command) so the block lifts on time."
+    );
+    record_recovery_error(&message);
+    if let Err(error) = publish_restored_session_status(session, false, true, &[]) {
         record_recovery_error(&format!(
-            "Restored session {previous_session} but its watcher did not confirm readiness."
+            "Session {session} is still armed without automatic recovery, and its status could not be published ({error})."
         ));
     }
+    outcome.recovery = RecoveryOutcome::RestoredRecoveryPending {
+        session: session.to_string(),
+        reason,
+    };
+    outcome
+}
 
-    // Detach the restored watcher: it runs until the restored session expires.
-    // Joining here would block past the session deadline and remove the
-    // readiness marker this helper has just confirmed.
-    drop(handle);
-    Ok(outcome)
+/// Republish the readable status for a session a rollback just restored.
+///
+/// Deliberately not `finalize_transaction`: rolling back deleted the
+/// replacement's journal, and the restored session has no journal of its own.
+/// Creating a fake transaction to reuse that path would make recovery treat a
+/// completed rollback as an unfinished commit. This only touches `status.json`,
+/// and only after confirming under the lock that `session` is still the
+/// authoritative one — never a newer, unrelated session.
+fn publish_restored_session_status(
+    session: &str,
+    watcher_ready: bool,
+    recovery_required: bool,
+    warnings: &[String],
+) -> io::Result<bool> {
+    let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
+    let Some(state) = SessionState::read_strict()? else {
+        return Ok(false);
+    };
+    if state.session_id != session || state.unlock_at <= now_secs() {
+        return Ok(false);
+    }
+    publish_status(&state, false, watcher_ready, recovery_required)?;
+    if !recovery_required {
+        clear_recovery_error();
+        if !warnings.is_empty() {
+            record_recovery_error(&warnings.join("; "));
+        }
+    }
+    Ok(true)
 }
 
 /// Readiness record written by a watcher once it has proved it can reach the
@@ -1584,7 +1866,7 @@ fn arm_block_outcome(
                 ),
             ));
         }
-        Recovery::None | Recovery::RolledBack => {}
+        Recovery::None | Recovery::RolledBack | Recovery::Committed => {}
     }
     let _ = migrate_legacy_state_locked()?;
 
@@ -2108,44 +2390,55 @@ pub fn current_exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("blocker"))
 }
 
-/// Start the detached watcher, telling it exactly which session it belongs to.
+/// Start the standalone CLI's detached watcher, telling it exactly which session
+/// it belongs to.
+///
+/// The desktop binary must not use this: its watcher command line is
+/// `--elevated wait`, supplied through [`ProcessWatcherLauncher::desktop`].
 pub fn spawn_watcher(session_id: &str) -> io::Result<()> {
-    spawn_detached(&current_exe(), &["wait-unlock", session_id])
+    ProcessWatcherLauncher::cli().spawn(session_id)
 }
 
-/// Test-only: start a watcher by calling `wait_unlock_controlled` directly in a
-/// background thread. This avoids spawning the CLI binary which doesn't exist in
-/// the test context.
-#[cfg(all(debug_assertions, feature = "test-overrides"))]
-pub fn spawn_watcher_for_tests(
-    session_id: String,
-    control: WatcherControl,
-) -> std::thread::JoinHandle<WatchOutcome> {
-    std::thread::spawn(move || wait_unlock_controlled(Some(session_id), control))
-}
-
-/// Start a watcher, confirm it reached its polling loop, and commit. A failed
-/// watcher restores the previous session (when there was one), including
-/// restarting its watcher so the restored session can still expire automatically.
-fn start_and_confirm_watcher(session: &str) -> io::Result<()> {
-    if let Err(error) = spawn_watcher(session) {
-        let _ = rollback_and_restore_watcher(session);
-        return Err(error);
+/// Start a watcher, confirm it reached its polling loop, and commit.
+///
+/// Every outcome is handled explicitly: a spawn failure, a readiness timeout, a
+/// rejected commit and a pre-commit error each roll the transaction back and
+/// report what actually happened, including a rollback that itself failed.
+fn start_and_confirm_watcher(session: &str, launcher: &dyn WatcherLauncher) -> io::Result<()> {
+    if let Err(error) = launcher.spawn(session) {
+        let outcome = rollback_and_restore_watcher(session, launcher)?;
+        return Err(io::Error::other(format!(
+            "Could not start the unlock watcher ({error}). Rollback: {}.",
+            outcome.recovery.describe()
+        )));
     }
-    if !wait_for_watcher_ready(session, Duration::from_secs(10)) {
-        let _ = rollback_and_restore_watcher(session);
+    if !wait_for_watcher_ready(session, READY_TIMEOUT) {
+        let outcome = rollback_and_restore_watcher(session, launcher)?;
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "The unlock watcher did not start; the previous session was restored.",
+            format!(
+                "The unlock watcher did not start. Rollback: {}.",
+                outcome.recovery.describe()
+            ),
         ));
     }
-    if !finalize_transaction(session)? {
-        let _ = rollback_and_restore_watcher(session);
-        return Err(io::Error::other(
-            "The block transaction could not be committed; the previous session was restored.",
-        ));
+    match finalize_transaction(session) {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            let outcome = rollback_and_restore_watcher(session, launcher)?;
+            Err(io::Error::other(format!(
+                "The block transaction could not be committed. Rollback: {}.",
+                outcome.recovery.describe()
+            )))
+        }
+        Err(error) => {
+            let outcome = rollback_and_restore_watcher(session, launcher)?;
+            Err(io::Error::other(format!(
+                "Could not commit the block ({error}). Rollback: {}.",
+                outcome.recovery.describe()
+            )))
+        }
     }
-    Ok(())
 }
 
 /// CLI entry point: block for a duration and start the detached watcher.
@@ -2168,7 +2461,8 @@ pub fn set_block(amount: u64, unit: Unit, mode: Mode) {
         }
     };
 
-    if let Err(error) = start_and_confirm_watcher(&session) {
+    let launcher = ProcessWatcherLauncher::cli();
+    if let Err(error) = start_and_confirm_watcher(&session, &launcher) {
         eprintln!("Could not start the auto-unlock watcher: {}", error);
         std::process::exit(1);
     }

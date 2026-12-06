@@ -4,6 +4,7 @@ pub mod hosts;
 pub mod lock;
 pub mod paths;
 pub mod server;
+pub mod watcher;
 
 pub use blocker::{
     ArmOutcome, PASSPHRASE_LEN, PASSPHRASE_LEN_MAX, PASSPHRASE_LEN_MIN, Pending, PublicStatus,
@@ -13,7 +14,8 @@ pub use blocker::{
     disarm_block, duration_seconds, existing_block_satisfies, finalize_transaction,
     focus_page_error, kill_all, load_mode, migrate_legacy_state, now_secs, passphrase_len,
     passphrase_required, pending_block, reconcile_startup, recovery_error, remaining_seconds,
-    rollback_and_restore_watcher, rollback_if_session_matches, rollback_transaction_for_session,
+    rollback_and_restore_watcher, rollback_and_restore_watcher_with_timeout,
+    rollback_if_session_matches, rollback_transaction_for_session,
     rollback_transaction_for_session_detailed, save_mode, save_passphrase_len,
     save_passphrase_required, session_armed_at, session_domains, session_mode, session_snapshot,
     session_view, set_block, set_unblock, spawn_detached, spawn_watcher, wait_for_watcher_ready,
@@ -24,9 +26,7 @@ pub use blocker::{
 pub use blocker::{arm_block, mark_watcher_ready_for_tests};
 // Test support that must never be reachable from a production build.
 #[cfg(all(debug_assertions, feature = "test-overrides"))]
-pub use blocker::{
-    load_journal_for_tests, rollback_and_restore_watcher_for_tests, spawn_watcher_for_tests,
-};
+pub use blocker::load_journal_for_tests;
 pub use hosts::{
     Mode, RepairOptions, add_domain, apply, canonicalize_domains, clean_block, hosts_fingerprint,
     is_blocked, latest_repair_backup, list_domains, load_domains, normalize_domain,
@@ -36,3 +36,4 @@ pub use hosts::{
     strip_managed_section, validate_domain,
 };
 pub use lock::ExclusiveLock;
+pub use watcher::{ProcessWatcherLauncher, READY_TIMEOUT, RecoveryOutcome, WatcherLauncher};

@@ -34,6 +34,8 @@ const state = {
   cycle: 0,
   /* schedule windows the user cancelled; keys are `${scheduleId}:${endMs}` */
   dismissed: [],
+  /* the "administrator access needed" notice was acknowledged */
+  elevationNoticeDismissed: false,
 };
 
 const timer = {
@@ -377,7 +379,9 @@ function renderStatus() {
   $("blockSummary").textContent = summary;
   $("stopBlockBtn").disabled = !block.active && !block.stale;
 
-  $("setupBanner").hidden = block.ready;
+  // Stay dismissed once acknowledged: the status refresh must not resurrect a
+  // notice the user already read.
+  $("setupBanner").hidden = block.ready || state.elevationNoticeDismissed;
 }
 
 function paintMode() {
@@ -1311,7 +1315,9 @@ function wire() {
   });
 
   $("setupDismiss").addEventListener("click", () => {
+    state.elevationNoticeDismissed = true;
     $("setupBanner").hidden = true;
+    save();
   });
 
   document.addEventListener("keydown", (event) => {
@@ -1341,6 +1347,7 @@ async function boot() {
       state.history = Array.isArray(loaded.history) ? loaded.history : [];
       state.cycle = Number(loaded.cycle) || 0;
       state.dismissed = Array.isArray(loaded.dismissed) ? loaded.dismissed.filter((value) => typeof value === "string") : [];
+      state.elevationNoticeDismissed = loaded.elevationNoticeDismissed === true;
     }
   } catch (error) {
     toast("Could not read saved settings.", true);

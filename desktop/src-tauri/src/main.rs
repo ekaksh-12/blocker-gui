@@ -72,6 +72,9 @@ struct AppState {
     cycle: u32,
     /// Scheduled windows the user cancelled, so they are not retried.
     dismissed: Vec<String>,
+    /// The one-time "administrator access needed" notice was acknowledged, so
+    /// the next status refresh does not bring it back.
+    elevation_notice_dismissed: bool,
 }
 
 impl Default for AppState {
@@ -84,6 +87,7 @@ impl Default for AppState {
             history: Vec::new(),
             cycle: 0,
             dismissed: Vec::new(),
+            elevation_notice_dismissed: false,
         }
     }
 }
@@ -818,25 +822,42 @@ fn run_elevated_helper(args: &[String]) -> i32 {
     }
 }
 
+/// The launcher this binary must use for every watcher it starts.
+///
+/// This executable only recognises `--elevated wait <session>`; any other
+/// argument falls through to ordinary Tauri initialisation and would open a GUI
+/// window instead of a watcher.
+fn watcher_launcher() -> blocker::ProcessWatcherLauncher {
+    blocker::ProcessWatcherLauncher::desktop()
+}
+
 /// Start the detached watcher that this binary knows how to run.
 fn spawn_watcher_process(session: &str) -> Result<(), String> {
-    blocker::spawn_detached(
-        &blocker::current_exe(),
-        &["--elevated", "wait", session],
-    )
-    .map_err(|error| format!("Could not start the unlock watcher: {error}"))
+    blocker::WatcherLauncher::spawn(&watcher_launcher(), session)
+        .map_err(|error| format!("Could not start the unlock watcher: {error}"))
 }
 
 /// Roll back a failed replacement and restore the previous session's ability to
 /// expire automatically.
 ///
-/// This delegates to the shared watcher-aware rollback in the core library,
-/// which handles watcher restart, expired-session cleanup, and recovery-error
-/// reporting consistently across CLI and desktop.
-fn rollback_and_restore(session: &str) {
-    match blocker::rollback_and_restore_watcher(session) {
-        Ok(_) => {}
-        Err(error) => eprintln!("Could not roll back the block: {error}"),
+/// This delegates to the shared watcher-aware rollback in the core library, and
+/// supplies this binary's own watcher command line so the restored session can
+/// actually be watched. The outcome is logged; a pending recovery is already
+/// recorded for the GUI to display.
+fn rollback_and_restore(session: &str) -> blocker::RecoveryOutcome {
+    match blocker::rollback_and_restore_watcher(session, &watcher_launcher()) {
+        Ok(outcome) => {
+            if !outcome.recovery.is_healthy() {
+                eprintln!("Rollback: {}", outcome.recovery.describe());
+            }
+            outcome.recovery
+        }
+        Err(error) => {
+            eprintln!("Could not roll back the block: {error}");
+            blocker::RecoveryOutcome::RollbackFailed {
+                reason: error.to_string(),
+            }
+        }
     }
 }
 

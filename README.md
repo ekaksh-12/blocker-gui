@@ -46,9 +46,10 @@ and to apps that use the system resolver.
 - **Explained in place** — an ⓘ button beside every setting opens a plain-language explanation.
 - **Reconciles after a crash or reboot** — the hosts entries and the deadline persist. Opening
   Blocker reconciles an unfinished transaction journal, lifts a block whose deadline has passed,
-  and restarts the unlock watcher for one that is still counting down. The operating system does
-  **not** restart that watcher by itself: until Blocker is opened again (or `kill` is run) an
-  expired block stays in the hosts file. This is a known limitation, not a background service.
+  and restarts the unlock watcher for one that is still counting down. The same work is available
+  headlessly through a privileged recovery command (`sudo blocker resume`, or the desktop binary
+  with `--elevated resume`), and opt-in service definitions live in `packaging/`. **No installer
+  enables them**, so out of the box an expired block waits for the app, its watcher, or `kill`.
 
 ## Download
 
@@ -170,6 +171,7 @@ sudo blocker repair              # preview, then remove a damaged managed sectio
 sudo blocker repair-preview      # show exactly what repair would delete
 sudo blocker restore             # restore the latest pre-repair hosts backup
 sudo blocker kill                # emergency: stop the app and lift every block
+sudo blocker resume              # privileged recovery after a crash or reboot
 ```
 
 `blocker block 2 hour` also works, and `sudo blocker remove youtube.com` removes a domain.
@@ -199,8 +201,18 @@ GUI is misbehaving. The leftover watcher process notices the missing deadline an
 seconds, which also closes the local focus-page servers.
 
 A reboot alone never lifts a block (the hosts entries and the deadline survive); the app reconciles
-them on its next launch — see the feature list above. Until then an expired block stays in place,
-because no watcher survives the reboot and Blocker does not install a background service.
+them on its next launch, and the same reconciliation is available without the GUI:
+
+```bash
+sudo blocker resume                                                       # standalone CLI
+sudo /usr/bin/blocker-desktop --elevated resume                           # installed desktop binary
+sudo /Applications/Blocker.app/Contents/MacOS/Blocker --elevated resume   # macOS
+```
+
+The command lines are not interchangeable: the CLI has a `resume` subcommand, while the desktop
+binary only enters its privileged helper behind `--elevated`. `packaging/` also holds an opt-in
+systemd unit, Task Scheduler script and launchd daemon; no installer enables them, so out of the box
+an expired block still waits for the app, a watcher, or one of the commands above.
 
 ### Upgrades and uninstalling
 
@@ -281,9 +293,12 @@ tests/               domain normalisation and block-lifecycle tests
   it is unavailable the block still works; blocked requests just fail to connect. HTTPS sites never
   show the page, because a hosts file cannot redirect port 443.
 - **Recovery** — the unlock watcher retries a failed restore every 15 seconds and records the last
-  error in `/etc/blocker/recovery_error` (shown in the app and by `blocker status`). A busy port 80
-  is recorded separately in `/etc/blocker/focus_page_error` and never replaces a recovery error. If
-  you ever need to intervene by hand, `/etc/blocker/hosts.original` is the pre-block file.
+  error in `/etc/blocker/recovery_error` (shown in the app and by `blocker status`). When a failed
+  replacement restores the previous session, the app distinguishes "restored with a live watcher"
+  from "restored, but automatic unlock is not running": the second case is recorded as a recovery
+  error and the status asks for recovery instead of reporting a healthy block. A busy port 80 is
+  recorded separately in `/etc/blocker/focus_page_error` and never replaces a recovery error. If you
+  ever need to intervene by hand, `/etc/blocker/hosts.original` is the pre-block file.
 - **Schedules only fire while the app is running** — enable *Launch at login* in Settings.
 - **DNS and resolver caching** — Blocker flushes the system resolver cache after a change
   (`resolvectl`/`systemd-resolve` on Linux, `dscacheutil` + `mDNSResponder` on macOS,
@@ -299,9 +314,11 @@ tests/               domain normalisation and block-lifecycle tests
   allow, so anything outside that feed still resolves.
 - **HTTPS never shows the focus page.** A hosts file changes name resolution, not the port, so
   `https://` requests go to `127.0.0.1:443` and fail to connect. The page is plain HTTP on port 80.
-- **No background recovery service.** An expired block is restored by the watcher, by opening the
-  app, or by `kill`. A crash of both the watcher and the app leaves the block until one of those
-  happens.
+- **Recovery after a crash is opt-in.** `sudo blocker resume` and the desktop binary's
+  `--elevated resume` reconcile an interrupted transaction, migrate legacy state and restart a
+  missing watcher; `packaging/` ships a systemd unit, a Task Scheduler script and a launchd daemon.
+  No installer enables them, and they have not been exercised on their native platforms here, so an
+  expired block is still restored by the watcher, by opening the app, or by `kill`.
 - **No signing or notarisation.** The installers are unsigned; SmartScreen and Gatekeeper warn.
 - **The domain list is visible to other local users** through `status.json` (see above).
 

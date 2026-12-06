@@ -37,8 +37,11 @@ package() {
         "$pkgdir/usr/share/icons/hicolor/256x256/apps/blocker.png"
     install -Dm644 packaging/blocker.desktop \
         "$pkgdir/usr/share/applications/blocker.desktop"
-    # Systemd user service for boot-time session recovery
+    # System-level recovery service: a session that outlived its process (reboot
+    # or crash) is reconciled by `/usr/bin/blocker resume`, which needs root to
+    # write /etc/hosts and /etc/blocker. A user service plus passwordless sudo
+    # would be a broader privilege grant for the same effect.
     install -Dm644 packaging/blocker-resume.service \
-        "$pkgdir/usr/lib/systemd/user/blocker-resume.service"
+        "$pkgdir/usr/lib/systemd/system/blocker-resume.service"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

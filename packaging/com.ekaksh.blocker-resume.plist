@@ -1,12 +1,28 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+    Privileged recovery for a Blocker session that outlived its process.
+
+    Install as a LaunchDaemon (root:wheel, mode 0644) at
+    /Library/LaunchDaemons/com.ekaksh.blocker-resume.plist.
+
+    The desktop binary starts its privileged helper only when it is given its
+    elevated flag, and `resume` then reconciles an interrupted transaction,
+    migrates legacy state, restores a missing watcher and republishes the public
+    status. Running it as a root LaunchDaemon is what makes it privileged: no
+    sudo rule is involved.
+
+    Deliberately no StandardOutPath/StandardErrorPath: a privileged process must
+    not write to predictable world-writable paths such as /tmp. Output goes to
+    the unified log; read it with `log show` filtered on the Blocker process.
+-->
 <plist version="1.0">
 <dict>
     <key>Label</key>
     <string>com.ekaksh.blocker-resume</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/bin/blocker</string>
+        <string>/Applications/Blocker.app/Contents/MacOS/Blocker</string>
         <string>--elevated</string>
         <string>resume</string>
     </array>
@@ -14,12 +30,8 @@
     <true/>
     <key>KeepAlive</key>
     <false/>
-    <key>StandardOutPath</key>
-    <string>/tmp/blocker-resume.log</string>
-    <key>StandardErrorPath</key>
-    <string>/tmp/blocker-resume.err</string>
     <key>ProcessType</key>
-    <string>Interactive</string>
+    <string>Background</string>
     <key>ThrottleInterval</key>
     <integer>30</integer>
 </dict>

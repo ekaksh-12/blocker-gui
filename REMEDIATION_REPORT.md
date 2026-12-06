@@ -1,9 +1,15 @@
 # Blocker v0.2.5 Remediation Report
 
 **Repository:** https://github.com/ekaksh-12/blocker-gui
-**Independently audited commit:** `6905516463e2d3f7f96f4d90128cfa533bbf101e` (v0.2.4)
-**Working tree:** v0.2.5 preparation, **not committed and not tagged**
-**Report date:** 2026-12-05
+**Independently audited commit:** `cbe125815262b28940d3a525f22cc45f4bba4238`
+**Previous audited commit:** `cf80bd0cc0a68db9840fc80e699d1c14048e1389`
+**Published release:** v0.2.4. v0.2.5 was **not** tagged, published or pushed.
+**Working tree:** v0.2.5 preparation, uncommitted
+**Report date:** 2026-12-06
+
+Section 15 covers the eighth audit (`cbe1258`). Where it disagrees with an
+earlier section, section 15 is authoritative; the earlier text is kept so the
+audit findings it answered stay visible.
 
 This report replaces the v0.2.4 report. That one overstated several behaviours:
 privileged status access, watcher readiness, previous-watcher restoration,
@@ -739,3 +745,217 @@ the new release gate have not been executed anywhere. Recommended next step:
 - Only then tag v0.2.5.
 
 No commit, tag, push or release was made as part of this work.
+---
+
+## 15. Eighth audit remediation (`cbe1258` → current working tree)
+
+The audited commit fixed one real defect (a failed replacement left the
+previous session without an automatic unlock) but introduced three production
+integration defects, and its regression test ran a copy of the algorithm rather
+than the algorithm itself. This section records the corrections.
+
+### 15.1 Findings
+
+| # | Finding | Severity | Status |
+| --- | --- | --- | --- |
+| 1.1 | Rollback restarted the watcher with the CLI command line from the desktop binary | P0 | FIXED AND VERIFIED |
+| 1.2 | Recovery reported success when the watcher never started / readiness never confirmed / status could not be published | P0 | FIXED AND VERIFIED |
+| 1.3 | Restored session's status was "published" through `finalize_transaction`, which had no journal to finalise | P0 | FIXED AND VERIFIED |
+| 1.4 | `rollback_and_restore_watcher_for_tests` duplicated the algorithm and hid the command-line regression; test watchers were detached with `drop(handle)` | P0 | FIXED AND VERIFIED |
+| 2.1 | Expired previous session: metadata deleted after (and regardless of) hosts cleanup | P0 | FIXED AND VERIFIED |
+| 2.2 | `strip_managed_section` wrote the hosts file through the generic metadata writer with lossy marker stripping | P0 | FIXED AND VERIFIED |
+| 2.3 | Expired-cleanup failure paths had no fault-injection tests | P0 | PARTIALLY FIXED |
+| 3.1 | Finalisation deleted the journal before final status publication (no durable commit point) | P0 | FIXED AND VERIFIED |
+| 3.2 | `clear_transaction_files` was order-blind; a partial failure could strand recovery | P0 | FIXED AND VERIFIED |
+| 3.3 | CLI finalisation let `?` skip the rollback branch and discarded rollback detail | P0 | IMPLEMENTED BUT NOT VERIFIED |
+| 3.4 | Commit-order regression matrix | P0 | PARTIALLY FIXED |
+| 4.1 | Linux recovery unit: user service + passwordless privilege rule + `blocker --elevated resume` | P0 | IMPLEMENTED BUT NOT VERIFIED |
+| 4.2 | Windows task: `-RunLevel Highest` does not grant administrator rights; PATH lookup | P0 | IMPLEMENTED BUT NOT VERIFIED |
+| 4.3 | macOS daemon: wrong arguments, `/usr/local/bin/blocker`, privileged `/tmp` logs | P0 | IMPLEMENTED BUT NOT VERIFIED |
+| 4.4 | Startup migration through privileged reconciliation | P0 | PARTIALLY FIXED (unchanged) |
+| 5.1–5.4 | Atomic watcher ownership, process-instance identity, recovery-aware reuse, protected-session replacement | P1 | NOT FIXED (this round) |
+| 6.1 | State-directory traversal (`0700` root directory hides public metadata) | P1 | PARTIALLY FIXED (unchanged) |
+| 6.2 | Lock-file ownership/type/permission validation | P1 | NOT FIXED |
+| 6.3 | Windows ACL semantics | P1 | NOT FIXED |
+| 6.4 | DNS flush resolved executables through `PATH`, no timeout | P1 | PARTIALLY FIXED |
+| 6.5 | Conflict-aware rollback used `strip_block_lenient` | P1 | FIXED AND VERIFIED |
+| 6.6 | Full metadata round-trip documentation | P1 | PARTIALLY FIXED (unchanged) |
+| 7.1–7.4 | Frontend/Pomodoro session ownership policy | P1 | NOT FIXED (this round) |
+| 8.1–8.4 | Test-infrastructure isolation | P1 | PARTIALLY FIXED |
+| 9.1–9.6 | Packaging/CI hardening | P2 | PARTIALLY FIXED |
+| 10 | Mandatory verification and report accuracy | — | FIXED AND VERIFIED |
+
+### 15.2 What changed
+
+**1.1 — one algorithm, an injected launcher.** `src/watcher.rs` is new. It holds
+`WatcherLauncher` (a trait with `command_line` and `spawn`) and
+`ProcessWatcherLauncher` with two constructors:
+
+- `ProcessWatcherLauncher::cli()` → `<exe> wait-unlock <session>`;
+- `ProcessWatcherLauncher::desktop()` → `<exe> --elevated wait <session>`.
+
+`rollback_and_restore_watcher(session, launcher)` in `src/blocker.rs` is the only
+watcher-aware rollback; it calls `launcher.spawn`, never `spawn_watcher` and never
+`current_exe()`. The CLI passes `ProcessWatcherLauncher::cli()`
+(`set_block`/`start_and_confirm_watcher`); `desktop/src-tauri/src/main.rs`
+passes `ProcessWatcherLauncher::desktop()` from `watcher_launcher()` for
+`helper_apply`, `helper_resume` and `rollback_and_restore`. `spawn_watcher()`
+remains as the CLI convenience wrapper and is documented as CLI-only.
+
+**1.2 — explicit outcomes.** `RecoveryOutcome` distinguishes
+`NothingToRollBack`, `RolledBack`, `Restored { watcher_restarted }`,
+`ExpiredSessionCleared`, `RestoredRecoveryPending`, `RollbackFailed` and
+`RecoveryConflict`, with `is_healthy()` and `describe()`. `RollbackOutcome` now
+carries `recovery` and `warnings`. A spawn failure or readiness timeout records
+the session, the error and the exact command that was attempted, republishes the
+status with `recovery_required`, and returns `RestoredRecoveryPending` — never
+`Restored`. `start_and_confirm_watcher` and the desktop helper include
+`outcome.recovery.describe()` in the error they report.
+
+**1.3 — status without a fake transaction.** `publish_restored_session_status`
+takes the lock, re-reads `session.json` strictly, refuses to act unless that
+session is still authoritative and still in the future, then publishes
+`status.json`. It never calls `finalize_transaction` and never creates a journal.
+It also refuses to overwrite the status of a newer session.
+
+**1.4 — tests drive the production path.**
+`rollback_and_restore_watcher_for_tests` and `spawn_watcher_for_tests` are
+deleted, along with the `drop(handle)` detachment. `tests/lifecycle.rs` defines
+`RecordingLauncher`, which implements `WatcherLauncher`: it records the command
+line and starts the real `wait_unlock_controlled` worker, and exposes `spawned()`
+and `stop_and_join()`. Every worker the recovery path starts is joined before its
+sandbox is dropped (`assert_eq!(launcher.stop_and_join(), vec![WatchOutcome::Finished])`).
+Failures are injected by a launcher that refuses to spawn, or one whose worker
+never marks readiness — not by a second implementation of the algorithm.
+
+**2.1 — ordering.** `abort_transaction_locked` now restores the hosts file first
+(an expired previous session's own managed section is dropped in that same strict,
+checked write), invalidates the DNS cache, then restores or removes the session
+record, then republishes or removes the public status, and only then deletes the
+journal. Any failure before the last step keeps the journal and records why
+(`fail_rollback`). Expired sessions no longer go through `strip_managed_section`
+after the metadata was deleted.
+
+**2.2 — safe hosts writer.** `strip_managed_section` (now unused by the rollback
+path, kept for repair-style callers) parses with the strict parser and writes
+through `write_hosts_checked`, which preserves mode/owner/group, rejects symlinks,
+detects external edits and keeps the recovery backup. The generic
+`write_public_file` is no longer used on the hosts file.
+
+**3.1/3.2 — commit point.** `finalize_transaction` now (1) re-verifies session,
+stage, readiness and the authoritative record, (2) publishes the final status —
+a failure here leaves everything intact so the caller can roll back, (3) writes
+`TxStage::Committed`, the durable commit point, then (4) cleans up. Cleanup
+failures are recorded as recovery errors but return `Ok(true)`: a committed
+session is never rolled back. `recover_interrupted_transaction_locked` treats
+`Committed` accordingly (finish cleanup, or wait for a watcher).
+`clear_transaction_files` removes the journal first, so a crash can never replay
+an obsolete transaction, and then the backups, ignoring `NotFound` so a partial
+cleanup is repeatable.
+
+**3.3 — CLI handling.** `start_and_confirm_watcher(session, launcher)` handles
+all four outcomes explicitly: spawn failure, readiness timeout, `Ok(false)`
+(commit rejected) and `Err` (pre-commit failure), each rolling back and reporting
+the rollback result through `RecoveryOutcome::describe()`.
+
+**4 — packaging command lines.** `packaging/blocker-resume.service` is now a
+system unit (`/usr/lib/systemd/system/`, installed there by the PKGBUILD) that
+runs `/usr/bin/blocker resume` as root with `KillMode=process`, with no privilege
+wrapper and no passwordless rule. `blocker-resume-task.ps1` requires an absolute
+`Blocker.exe` path, verifies it exists, runs `Blocker.exe --elevated resume` as
+**SYSTEM** (`ServiceAccount`, highest) and refuses to run unelevated. The plist
+runs `/Applications/Blocker.app/Contents/MacOS/Blocker --elevated resume` as a
+root LaunchDaemon, keeps `RunAtLoad`, and no longer writes privileged logs to
+`/tmp`.
+
+**6.4 — trusted subprocesses.** `hosts::flush_dns_cache` now resolves
+`resolvectl`, `systemd-resolve`, `dscacheutil`, `killall` and `ipconfig` through
+`hosts::trusted_command` (absolute `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`, or
+`%SystemRoot%\System32`) and waits at most five seconds before killing a hung
+helper. It still shells out rather than using a native resolver API.
+
+**7.1 — test safety.** Tests set `BLOCKER_SKIP_DNS_FLUSH`, so no automated run
+touches the real resolver cache. `Sandbox` clears every fault-injection variable
+before and after each test.
+
+### 15.3 Verification actually run
+
+Linux x86_64, `CARGO_INCREMENTAL=0` (incremental compilation intermittently
+crashes rustc on this host), from the repository root.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | exit 0 |
+| `cargo check --locked --all-targets --features test-overrides` | exit 0, 0 warnings |
+| `cargo clippy --locked --all-targets --features test-overrides -- -D warnings` | exit 0 |
+| `cargo test --locked --features test-overrides` | exit 0 — **30 unit + 7 domain + 47 lifecycle = 84 tests**, 0 failed (37 lifecycle tests preserved, 10 added) |
+| `cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml` | exit 0, 0 warnings |
+| `node --check desktop/ui/app.js` | exit 0 |
+| `node --test desktop/ui/app.test.js` | exit 0 — 8 tests, 0 failed |
+| `bash -n PKGBUILD` | exit 0 |
+| `python3 -c "xml.etree.ElementTree.parse('packaging/com.ekaksh.blocker-resume.plist')"` | exit 0 |
+| `systemd-analyze verify packaging/blocker-resume.service` | unit parses; reports `/usr/bin/blocker` missing on this host (not installed here) |
+
+New regression tests (all passing):
+
+| Test | Covers |
+| --- | --- |
+| `cli_and_desktop_watchers_use_their_own_command_lines` | 1.1 — exact production arguments for both binaries |
+| `watcher_a_restored_after_watcher_b_failure` (rewritten) | 1.1/1.3 — production algorithm, injected launcher, live restarted watcher, published status |
+| `rollback_without_a_restartable_watcher_reports_pending_recovery` | 1.2 — spawn failure is not success; status says recovery required |
+| `rollback_times_out_when_the_restored_watcher_never_confirms_readiness` | 1.2 — readiness timeout |
+| `a_newer_session_is_never_overwritten_by_a_pending_recovery` | 1.3 — stale recovery leaves a newer session alone |
+| `previous_session_expires_during_replacement` (rewritten) | 1.2 — `ExpiredSessionCleared`, no watcher started |
+| `hosts_restore_failure_during_expired_cleanup_keeps_recovery_material` | 2.1/2.3 — metadata and journal retained |
+| `malformed_markers_during_rollback_are_a_conflict_not_a_lossy_repair` | 2.2/6.5 — conflict reported, file untouched |
+| `expired_cleanup_is_repeatable_after_a_status_removal_failure` | 2.1/3.2 — retry completes, no data loss |
+| `failed_status_publication_keeps_the_transaction_recoverable` | 3.1 — pre-commit failure |
+| `post_commit_cleanup_failure_never_rolls_the_session_back` | 3.1/3.2 — post-commit recovery |
+| `a_stale_helper_cannot_finalise_a_newer_transaction` | 3.4 — stale finaliser refused |
+
+Not run, and therefore not claimed: any real elevated (`pkexec`/UAC/osascript)
+execution, an actual `blocker-desktop --elevated wait` child process,
+Windows/macOS compilation or service registration, a clean Arch `makepkg`, and the
+GitHub Actions workflows.
+
+### 15.4 Production path traces
+
+- **CLI rollback** → `set_block` → `start_and_confirm_watcher(_, cli launcher)` →
+  `rollback_and_restore_watcher` → `<exe> wait-unlock <session>` → readiness →
+  `publish_restored_session_status`.
+- **Desktop rollback** → `helper_apply` → `watcher_launcher()` →
+  `rollback_and_restore_watcher(_, desktop launcher)` →
+  `<exe> --elevated wait <session>` (never the CLI subcommand, never a GUI).
+- **Expired previous session** → `abort_transaction_locked` → strict hosts restore
+  with the expired section dropped → DNS flush → metadata removal → status
+  removal → journal removal.
+- **Hosts restore failure** → `RollbackFailure::Failed` → journal retained →
+  `RecoveryOutcome::RollbackFailed` → recovery error.
+- **Commit** → `publish_status` → `TxStage::Committed` → cleanup; a cleanup
+  failure is reported but never rolled back.
+- **Interrupted commit** → `recover_interrupted_transaction_locked` →
+  `Committed`: finish cleanup or wait for the watcher; `Prepared`/`HostsWritten`:
+  roll back.
+
+### 15.5 Remaining limitations
+
+1. Phases 5–7 and most of 8–9 of this assignment are untouched: atomic watcher
+   ownership, PID-reuse/process-instance identity, recovery-aware reuse,
+   protected-session replacement, lock-file/Windows ACL validation, the frontend
+   session-ownership policy and the packaging/CI findings.
+2. Fault-injection coverage is partial (2.3): hosts write failure, malformed
+   markers and status-removal failure are covered; hosts *read* failure,
+   replacement failure, session-state-removal failure and recovery-journal
+   cleanup failure are not separately injected.
+3. `start_and_confirm_watcher` (3.3) is exercised only through the code paths the
+   tests reach; `set_block`'s process-exit behaviour was not run.
+4. The recovery service definitions are written but were verified only by
+   parsing (`systemd-analyze`, XML parse, PowerShell review); none was registered
+   or exercised on its platform.
+5. `ensure_state_dir` still accepts a root-owned `0700` directory, which hides the
+   public status from the GUI (6.1).
+6. No Windows/macOS build, no real elevation, no `makepkg`, no CI run.
+
+**Recommendation unchanged:** v0.2.5 is not ready to tag. Phases 5–9 remain open,
+and every platform integration above is unverified natively. No commit, tag,
+push or release was made as part of this work.
