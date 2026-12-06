@@ -25,8 +25,8 @@ use blocker::{
     load_journal_for_tests, mark_watcher_ready_for_tests, migrate_legacy_state, normalize_domain,
     reconcile_startup, recovery_error, repair_block, restore_repair_backup,
     rollback_and_restore_watcher, rollback_and_restore_watcher_with_timeout,
-    rollback_transaction_for_session, session_snapshot, session_view, strip_block,
-    wait_unlock_controlled, watcher_is_ready,
+    rollback_transaction_for_session, save_passphrase_required, session_snapshot, session_view,
+    strip_block, wait_unlock_controlled, watcher_is_ready,
 };
 static GUARD: Mutex<()> = Mutex::new(());
 
@@ -695,6 +695,65 @@ fn reuse_is_decided_atomically_by_the_privileged_backend() {
         "a longer request must replace the session"
     );
     assert_ne!(stricter.session_id, first.session_id);
+}
+
+/// Reuse must not report success for a session nothing can lift: a committed
+/// block whose watcher is gone is replaced by a fresh, watched session.
+#[test]
+fn reuse_refuses_a_session_whose_watcher_is_gone() {
+    let _sandbox = Sandbox::new("reuse-requires-watcher");
+    // `arm_block` commits and then clears its own readiness record, which is
+    // exactly the state left by a watcher that died after the commit.
+    let session = arm_block(1800, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm");
+    assert!(!watcher_is_ready(&session));
+
+    let outcome = arm_block_reusing(600, None, &domains(&["youtube.com"]), Mode::Blacklist)
+        .expect("a covered but unwatched request still arms");
+    assert!(
+        !outcome.reused,
+        "a session without a live watcher must not be reused"
+    );
+    assert_ne!(outcome.session_id, session);
+}
+
+/// The passphrase protects an early stop, so a replacement must not be able to
+/// weaken or shorten the running block without it.
+#[test]
+fn a_protected_session_cannot_be_weakened_by_a_replacement() {
+    let _sandbox = Sandbox::new("protected-replacement");
+    save_passphrase_required(true).expect("enable the passphrase");
+    let session = arm_block(
+        1800,
+        &domains(&["youtube.com", "reddit.com"]),
+        Mode::Blacklist,
+    )
+    .expect("arm");
+
+    let shorter = arm_block_reusing(
+        60,
+        None,
+        &domains(&["youtube.com", "reddit.com"]),
+        Mode::Blacklist,
+    )
+    .expect_err("a shorter block must not replace a protected one");
+    assert_eq!(shorter.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(current_session_id().as_deref(), Some(session.as_str()));
+
+    let narrower = arm_block_reusing(1800, None, &domains(&["youtube.com"]), Mode::Blacklist)
+        .expect_err("a smaller domain set must not replace a protected one");
+    assert_eq!(narrower.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(current_session_id().as_deref(), Some(session.as_str()));
+
+    // At least as strict — longer and a superset of the blocked sites — is a
+    // replacement the user clearly meant, so it is allowed.
+    let stronger = arm_block_reusing(
+        3600,
+        None,
+        &domains(&["youtube.com", "reddit.com", "x.com"]),
+        Mode::Blacklist,
+    )
+    .expect("a stricter block may replace a protected one");
+    assert_ne!(stronger.session_id, session);
 }
 
 /// A second watcher must not fight the first one for the same session.

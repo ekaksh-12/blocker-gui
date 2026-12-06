@@ -775,7 +775,8 @@ than the algorithm itself. This section records the corrections.
 | 4.4 | Startup migration through privileged reconciliation | P0 | PARTIALLY FIXED (unchanged) |
 | 5.1 | Watcher ownership was checked before the lock, so two simultaneous watchers could both conclude nobody owned the session | P1 | FIXED AND VERIFIED |
 | 5.2 | Readiness accepted any live PID; a recycled PID passed the check and a stale record survived reboots | P1 | FIXED AND VERIFIED (Linux/Windows); PARTIALLY on macOS |
-| 5.3–5.4 | Recovery-aware reuse, protected-session replacement | P1 | NOT FIXED (this round) |
+| 5.3 | Reuse ignored recovery state, so a session whose watcher had died was reported as reused | P1 | FIXED AND VERIFIED |
+| 5.4 | A passphrase-protected session could be replaced by a shorter or weaker block, bypassing the passphrase | P1 | FIXED AND VERIFIED |
 | 6.1 | State-directory traversal (`0700` root directory hides public metadata) | P1 | PARTIALLY FIXED (unchanged) |
 | 6.2 | Lock-file ownership/type/permission validation | P1 | NOT FIXED |
 | 6.3 | Windows ACL semantics | P1 | NOT FIXED |
@@ -885,6 +886,25 @@ left over from an earlier boot, therefore fails. macOS exposes no start time in
 this code path, so readiness there still degrades to PID liveness — documented in
 §15.5.
 
+**5.3 — recovery-aware reuse.** `existing_block_satisfies_locked` now refuses to
+reuse a session unless it is healthy: `watcher_is_ready` must hold for that
+session and no recovery error may be outstanding. An unhealthy session is
+therefore *replaced*, which starts a fresh watcher, instead of returning
+`reused: true` for a block that nothing would ever lift. The unprivileged
+advisory check (`existing_block_satisfies`) applies the same rule to the
+published snapshot (`watcher_ready`, `recovery_required`), so the GUI no longer
+offers a reuse the privileged backend will decline.
+
+**5.4 — protected-session replacement.** Replacement is the other way past the
+passphrase: with `require_passphrase` set, stopping early needs the passphrase,
+but arming a *different* session replaced the protected one and lifted it
+without ever asking. `protected_replacement_locked` now refuses (with
+`PermissionDenied`) to replace a live protected session unless the new request is
+at least as strict — same mode, the whole remaining time covered, and at least
+the same sites blocked (a superset in blacklist mode, a subset in whitelist mode).
+A stricter request still replaces the session, which is how a stale, unwatched
+protected block is repaired.
+
 **6.4 — trusted subprocesses.** `hosts::flush_dns_cache` now resolves
 `resolvectl`, `systemd-resolve`, `dscacheutil`, `killall` and `ipconfig` through
 `hosts::trusted_command` (absolute `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`, or
@@ -905,7 +925,7 @@ crashes rustc on this host), from the repository root.
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo check --locked --all-targets --features test-overrides` | exit 0, 0 warnings |
 | `cargo clippy --locked --all-targets --features test-overrides -- -D warnings` | exit 0 |
-| `cargo test --locked --features test-overrides` | exit 0 — **30 unit + 7 domain + 49 lifecycle = 86 tests**, 0 failed (the 37 pre-audit lifecycle tests are all preserved) |
+| `cargo test --locked --features test-overrides` | exit 0 — **30 unit + 7 domain + 51 lifecycle = 88 tests**, 0 failed (the 37 pre-audit lifecycle tests are all preserved) |
 | `cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml` | exit 0, 0 warnings |
 | `node --check desktop/ui/app.js` | exit 0 |
 | `node --test desktop/ui/app.test.js` | exit 0 — 8 tests, 0 failed |
@@ -931,6 +951,8 @@ New regression tests (all passing):
 | `a_stale_helper_cannot_finalise_a_newer_transaction` | 3.4 — stale finaliser refused |
 | `simultaneous_watchers_claim_exactly_one_ownership` | 5.1 — four watchers released from one barrier; exactly one keeps the session, three exit `Stopped` |
 | `a_reused_pid_does_not_pass_the_readiness_check` | 5.2 — a record with a live PID but a different start time is rejected; restoring the real start time makes it valid again |
+| `reuse_refuses_a_session_whose_watcher_is_gone` | 5.3 — a committed session without a readiness record is replaced, not reused |
+| `a_protected_session_cannot_be_weakened_by_a_replacement` | 5.4 — shorter and narrower requests are refused with `PermissionDenied` and the session is unchanged; a longer, broader request is allowed |
 
 Not run, and therefore not claimed: any real elevated (`pkexec`/UAC/osascript)
 execution, an actual `blocker-desktop --elevated wait` child process,
@@ -958,9 +980,9 @@ GitHub Actions workflows.
 
 ### 15.5 Remaining limitations
 
-1. Phases 5.3–7 and most of 8–9 of this assignment are untouched:
-   recovery-aware reuse, protected-session replacement, lock-file/Windows ACL
-   validation, the frontend session-ownership policy and the packaging/CI findings.
+1. Phases 6–7 and most of 8–9 of this assignment are untouched: lock-file/Windows
+   ACL validation, the frontend session-ownership policy and the packaging/CI
+   findings. Phase 5 is complete.
 2. Fault-injection coverage is partial (2.3): hosts write failure, malformed
    markers and status-removal failure are covered; hosts *read* failure,
    replacement failure, session-state-removal failure and recovery-journal
@@ -979,6 +1001,6 @@ GitHub Actions workflows.
    still relies on PID liveness alone; Linux (`/proc/<pid>/stat`) and Windows
    (`GetProcessTimes`) do reject a recycled PID (5.2).
 
-**Recommendation unchanged:** v0.2.5 is not ready to tag. Phases 5–9 remain open,
+**Recommendation unchanged:** v0.2.5 is not ready to tag. Phases 6–9 remain open,
 and every platform integration above is unverified natively. No commit, tag,
 push or release was made as part of this work.

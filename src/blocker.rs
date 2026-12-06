@@ -1795,6 +1795,7 @@ pub fn mark_watcher_ready_for_tests(session: &str) {
     let _ = mark_watcher_ready(session);
 }
 
+#[cfg(feature = "test-overrides")]
 fn mark_watcher_ready(session: &str) -> io::Result<()> {
     mark_watcher_ready_with(session, &new_watcher_token())
 }
@@ -1993,6 +1994,17 @@ fn arm_block_outcome(
         });
     }
 
+    // Replacing the running session must not defeat the passphrase: otherwise
+    // starting a weaker block would be an early stop without the passphrase.
+    if let Some(protected) = protected_replacement_locked(unlock_at, &canonical, mode)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "The running block ({protected}) requires the passphrase to stop. A new block cannot shorten it or block less; stop that block first."
+            ),
+        ));
+    }
+
     let previous = SessionState::read_strict()?;
     let session_id = new_session_id();
     let next_state = SessionState::new(session_id.clone(), unlock_at, mode, canonical.clone());
@@ -2104,6 +2116,13 @@ fn existing_block_satisfies_locked(
     let Some(state) = SessionState::read_strict()? else {
         return Ok(None);
     };
+    // A session is reusable only while it is healthy. Reusing a session whose
+    // watcher died, or whose recovery is outstanding, would report success for a
+    // block that nothing will lift — so let the caller replace it with a fresh
+    // session (and a fresh watcher) instead.
+    if !watcher_is_ready(&state.session_id) || recovery_error().is_some() {
+        return Ok(None);
+    }
     let now = now_secs();
     if state.unlock_at <= now || state.mode != requested_mode {
         return Ok(None);
@@ -2123,6 +2142,52 @@ fn existing_block_satisfies_locked(
     } else {
         Ok(None)
     }
+}
+
+/// Refuse to replace a session the user protected with the passphrase.
+///
+/// `require_passphrase` is what makes stopping a block early need the
+/// passphrase. If a new request could replace that session, starting a weaker
+/// block would lift the block without ever asking for the passphrase, so a
+/// replacement is allowed only when it is at least as strict as what it
+/// replaces: same mode, the whole remaining time covered, and at least the same
+/// sites blocked.
+fn protected_replacement_locked(
+    unlock_at: u64,
+    requested_domains: &[String],
+    requested_mode: Mode,
+) -> io::Result<Option<String>> {
+    if !passphrase_required() {
+        return Ok(None);
+    }
+    let Some(state) = SessionState::read_strict()? else {
+        return Ok(None);
+    };
+    let now = now_secs();
+    if state.unlock_at <= now {
+        // Nothing is being protected any more; an expired session is not a
+        // block to preserve.
+        return Ok(None);
+    }
+    let mut current = state.domains.clone();
+    current.sort();
+    current.dedup();
+    if state.mode == requested_mode && unlock_at >= state.unlock_at {
+        let at_least_as_strict = match requested_mode {
+            // Blacklist: the new block must still block every site blocked now.
+            Mode::Blacklist => current
+                .iter()
+                .all(|domain| requested_domains.contains(domain)),
+            // Whitelist: the new block must allow no site it does not allow now.
+            Mode::Whitelist => requested_domains
+                .iter()
+                .all(|domain| current.contains(domain)),
+        };
+        if at_least_as_strict {
+            return Ok(None);
+        }
+    }
+    Ok(Some(state.session_id))
 }
 
 fn new_session_id() -> String {
@@ -2249,6 +2314,11 @@ pub fn existing_block_satisfies(
 ) -> Option<u64> {
     let view = session_view();
     if view.phase != SessionPhase::Active {
+        return None;
+    }
+    // Reuse is only advertised for a healthy session; the privileged check
+    // repeats this against the live watcher record.
+    if !view.watcher_ready || view.recovery_required {
         return None;
     }
     if !crate::hosts::is_blocked() {
