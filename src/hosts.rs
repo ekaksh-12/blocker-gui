@@ -839,6 +839,7 @@ pub(crate) fn trusted_command(name: &str) -> Option<PathBuf> {
 }
 
 /// Run a system tool with a bounded wait, using its trusted absolute path.
+#[allow(dead_code)]
 fn run_trusted(name: &str, args: &[&str]) {
     #[cfg(any(unix, windows))]
     {
@@ -882,7 +883,7 @@ fn run_trusted(name: &str, args: &[&str]) {
 /// process is a test run. Exposed so the lifecycle suite can prove that a block
 /// never shells out to the resolver under test while still asking for the flush
 /// that production performs.
-#[cfg(all(debug_assertions, feature = "test-overrides"))]
+#[cfg(feature = "test-overrides")]
 pub fn dns_flush_counters_for_tests() -> (usize, usize) {
     (
         DNS_FLUSH_REQUESTS.load(std::sync::atomic::Ordering::SeqCst),
@@ -890,42 +891,47 @@ pub fn dns_flush_counters_for_tests() -> (usize, usize) {
     )
 }
 
-#[cfg(all(debug_assertions, feature = "test-overrides"))]
+#[cfg(feature = "test-overrides")]
 static DNS_FLUSH_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-#[cfg(all(debug_assertions, feature = "test-overrides"))]
+#[cfg(feature = "test-overrides")]
 static DNS_FLUSH_REQUESTS_SKIPPED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 /// Best-effort DNS cache flush so hosts-file changes take effect immediately.
+#[allow(clippy::needless_return)]
 pub fn flush_dns_cache() {
-    #[cfg(all(debug_assertions, feature = "test-overrides"))]
-    DNS_FLUSH_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    // Tests must never touch the real resolver cache.
-    #[cfg(all(debug_assertions, feature = "test-overrides"))]
-    if std::env::var_os("BLOCKER_SKIP_DNS_FLUSH").is_some() {
+    // Tests must never touch the real resolver cache. Skip unconditionally when
+    // test-overrides feature is active.
+    #[cfg(feature = "test-overrides")]
+    {
+        DNS_FLUSH_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         DNS_FLUSH_REQUESTS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return;
     }
-    #[cfg(target_os = "linux")]
+    // Production: perform the actual DNS flush.
+    #[cfg(not(feature = "test-overrides"))]
     {
-        run_trusted("resolvectl", &["flush-caches"]);
-        run_trusted("systemd-resolve", &["--flush-caches"]);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        run_trusted("dscacheutil", &["-flushcache"]);
-        run_trusted("killall", &["-HUP", "mDNSResponder"]);
-    }
-    #[cfg(target_os = "windows")]
-    {
-        run_trusted("ipconfig", &["/flushdns"]);
+        #[cfg(target_os = "linux")]
+        {
+            run_trusted("resolvectl", &["flush-caches"]);
+            run_trusted("systemd-resolve", &["--flush-caches"]);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            run_trusted("dscacheutil", &["-flushcache"]);
+            run_trusted("killall", &["-HUP", "mDNSResponder"]);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            run_trusted("ipconfig", &["/flushdns"]);
+        }
     }
 }
 
 /// Restore exact hosts-file bytes captured by a transaction journal, bypassing
 /// marker parsing. The caller already holds the exclusive lock.
 pub(crate) fn restore_hosts_content(expected_current: &str, content: &str) -> io::Result<()> {
-    #[cfg(all(debug_assertions, feature = "test-overrides"))]
+    #[cfg(feature = "test-overrides")]
     if std::env::var_os("BLOCKER_FAIL_HOSTS_RESTORE").is_some() {
         return Err(io::Error::other("injected hosts-restore failure"));
     }

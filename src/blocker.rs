@@ -2594,23 +2594,20 @@ fn stop_desktop_app() -> bool {
     hit
 }
 
-/// Prefer absolute system paths over whatever an inherited `PATH` points at.
-#[cfg(unix)]
+/// Consolidated trusted command resolution. Delegates to the hosts module's
+/// implementation which handles both Unix and Windows system directories.
 pub(crate) fn trusted_command(name: &str) -> Option<PathBuf> {
-    for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
-        let candidate = PathBuf::from(dir).join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    crate::hosts::trusted_command(name)
 }
 
 #[cfg(windows)]
 fn stop_desktop_app() -> bool {
+    let Some(taskkill) = trusted_command("taskkill") else {
+        return false;
+    };
     let mut hit = false;
     for image in ["Blocker.exe", "blocker-desktop.exe"] {
-        let status = Command::new("taskkill")
+        let status = Command::new(&taskkill)
             .args(["/IM", image, "/F"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
