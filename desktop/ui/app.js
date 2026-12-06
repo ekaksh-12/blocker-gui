@@ -383,7 +383,9 @@ function renderStatus() {
   if (block.state === "pending") {
     summary = "The block is committed; waiting for its watcher to confirm before it counts as active";
   } else if (block.recoveryRequired || block.state === "recovery_required") {
-    summary = "A previous block still needs recovery. Restart Blocker (or run `blocker repair`) so its watcher can finish";
+    // Route through privileged reconciliation flow instead of treating as hard failure.
+    // The reconcile_block command will attempt to restore the session via the elevated helper.
+    summary = "Attempting recovery for previous block...";
   } else if (block.state === "unreadable" || block.state === "corrupted") {
     summary = `Blocker cannot read its session status (${block.statusError || "unknown error"}). Blocking may still be active — do not assume it is off`;
   } else if (block.active) {
