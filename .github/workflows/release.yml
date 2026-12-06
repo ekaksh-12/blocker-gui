@@ -75,7 +75,7 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Verify package versions match the tag
         if: startsWith(github.ref, 'refs/tags/')
@@ -90,9 +90,9 @@ jobs:
               exit 1
             fi
           }
-          check Cargo.toml "$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
-          check desktop/src-tauri/Cargo.toml "$(grep -m1 '^version' desktop/src-tauri/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
-          check desktop/src-tauri/tauri.conf.json "$(grep -m1 '"version"' desktop/src-tauri/tauri.conf.json | sed -E 's/.*"version": *"([^"]*)".*/\1/')"
+          check Cargo.toml "$(grep -m1 '^version' Cargo.toml | sed -E 's/.*\"(.*)\".*/\1/')"
+          check desktop/src-tauri/Cargo.toml "$(grep -m1 '^version' desktop/src-tauri/Cargo.toml | sed -E 's/.*\"(.*)\".*/\1/')"
+          check desktop/src-tauri/tauri.conf.json "$(grep -m1 '"version"' desktop/src-tauri/tauri.conf.json | sed -E 's/.*\"version\": *\"([^\"]*)\".*/\1/')"
           check PKGBUILD "$(grep -m1 '^pkgver=' PKGBUILD | cut -d= -f2)"
 
       - name: Install Linux dependencies
@@ -140,8 +140,7 @@ jobs:
             "desktop/src-tauri/target/release/bundle/dmg/*.dmg" \
             "desktop/src-tauri/target/release/bundle/deb/*.deb" \
             "desktop/src-tauri/target/release/bundle/rpm/*.rpm" \
-            "desktop/src-tauri/target/release/bundle/msi/*.msi" \
-            "desktop/src-tauri/target/release/bundle/nsis/*-setup.exe"; do
+            "desktop/src-tauri/target/release/bundle/msi/*.msi"; do
             for file in $pattern; do
               cp "$file" dist/
               found=$((found + 1))

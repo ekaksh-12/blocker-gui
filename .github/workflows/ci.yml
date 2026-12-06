@@ -19,10 +19,14 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy (warnings are errors)
         run: cargo clippy --locked --all-targets --features test-overrides -- -D warnings
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked 2>&1
       - name: cargo-deny (advisory & license check)
-        run: cargo deny check --all-features 2>&1
+        run: cargo deny check 2>&1
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked 2>&1
       - name: cargo-audit
-        run: cargo install cargo-audit 2>/dev/null; cargo audit --all-features 2>&1
+        run: cargo audit 2>&1
       - name: Frontend syntax
         run: node --check desktop/ui/app.js
       - name: Frontend behaviour tests
@@ -31,9 +35,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          root="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
-          desktop="$(grep -m1 '^version' desktop/src-tauri/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
-          tauri="$(grep -m1 '"version"' desktop/src-tauri/tauri.conf.json | sed -E 's/.*"version": *"([^"]*)".*/\1/')"
+          root="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*\"(.*)\".*/\1/')"
+          desktop="$(grep -m1 '^version' desktop/src-tauri/Cargo.toml | sed -E 's/.*\"(.*)\".*/\1/')"
+          tauri="$(grep -m1 '\"version\"' desktop/src-tauri/tauri.conf.json | sed -E 's/.*\"version\": *\"([^\"]*)\".*/\1/')"
           package="$(grep -m1 '^pkgver=' PKGBUILD | cut -d= -f2)"
           lock_root="$(awk '/^name = "blocker"$/{getline; print $3}' Cargo.lock | tr -d '"' | head -n1)"
           lock_desktop="$(awk '/^name = "blocker"$/{getline; print $3}' desktop/src-tauri/Cargo.lock | tr -d '"' | head -n1)"
