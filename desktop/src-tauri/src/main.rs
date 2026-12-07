@@ -391,10 +391,8 @@ fn elevate(args: &[String]) -> Result<(), String> {
         if status.success() {
             return Ok(());
         }
-        if let Some(code) = status.code() {
-            if code == 126 || code == 127 {
-                return Err("Authorization was cancelled.".to_string());
-            }
+        if matches!(status.code(), Some(126 | 127)) {
+            return Err("Authorization was cancelled.".to_string());
         }
     }
 
@@ -528,7 +526,7 @@ async fn apply_block(
     if seconds == 0 {
         return Err("Pick a block length first.".to_string());
     }
-    let seconds = u64::from(seconds.min(365 * 24 * 3600));
+    let seconds = seconds.min(365 * 24 * 3600);
 
     // Validate at the Tauri boundary using the same authoritative pipeline as
     // the elevated helper. Invalid entries are rejected, never silently dropped:
