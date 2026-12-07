@@ -247,16 +247,17 @@ fn block_status() -> BlockStatus {
 
     // Auto-reconcile when a block was left behind after a reboot (RecoveryRequired).
     // The hosts file and deadline survive the reboot, but the watcher process dies,
-    // so the block can never lift on its own. Attempt reconciliation immediately
-    // so the block can continue its countdown normally.
-    let auto_reconciled = if view.recovery_required {
-        tauri::async_runtime::spawn_blocking(move || elevate(&["resume".to_string()]))
-            .await
-            .map_err(|error| error.to_string())
-            .ok()
-    } else {
-        None
-    };
+    // so the block can never lift on its own. `block_status` is a synchronous
+    // polling command, so the elevation runs on a detached thread instead of
+    // blocking the status response (and the GUI) behind a password prompt.
+    if view.recovery_required && !AUTO_RECONCILE_STARTED.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(|| {
+            if elevate(&["resume".to_string()]).is_err() {
+                // Leave the prompt retryable on the next status poll.
+                AUTO_RECONCILE_STARTED.store(false, Ordering::SeqCst);
+            }
+        });
+    }
 
     BlockStatus {
         active,
@@ -276,7 +277,7 @@ fn block_status() -> BlockStatus {
         state: phase_name(view.phase).to_string(),
         pending: view.pending,
         watcher_ready: view.watcher_ready,
-        recovery_required: view.recovery_required || auto_reconciled.is_some(),
+        recovery_required: view.recovery_required,
         status_error: view.error,
         focus_page_error: blocker::focus_page_error(),
     }
@@ -605,6 +606,22 @@ async fn apply_block(
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// Set while the one-shot startup reconciliation is running, so polling the
+/// status cannot launch a second elevation prompt for the same leftover block.
+static AUTO_RECONCILE_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Only one block request may run at a time, so a double click cannot start two
+/// elevations with different durations.
+static BLOCK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct InFlight;
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        BLOCK_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Ask an elevated helper to prove it can read the hosts file without changing
