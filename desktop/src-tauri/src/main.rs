@@ -245,20 +245,6 @@ fn block_status() -> BlockStatus {
     };
     let recovery_error = blocker::recovery_error().or_else(|| view.error.clone());
 
-    // Auto-reconcile when a block was left behind after a reboot (RecoveryRequired).
-    // The hosts file and deadline survive the reboot, but the watcher process dies,
-    // so the block can never lift on its own. `block_status` is a synchronous
-    // polling command, so the elevation runs on a detached thread instead of
-    // blocking the status response (and the GUI) behind a password prompt.
-    if view.recovery_required && !AUTO_RECONCILE_STARTED.swap(true, Ordering::SeqCst) {
-        std::thread::spawn(|| {
-            if elevate(&["resume".to_string()]).is_err() {
-                // Leave the prompt retryable on the next status poll.
-                AUTO_RECONCILE_STARTED.store(false, Ordering::SeqCst);
-            }
-        });
-    }
-
     BlockStatus {
         active,
         remaining: if active { view.remaining } else { 0 },
@@ -607,10 +593,6 @@ async fn apply_block(
     .await
     .map_err(|error| error.to_string())?
 }
-
-/// Set while the one-shot startup reconciliation is running, so polling the
-/// status cannot launch a second elevation prompt for the same leftover block.
-static AUTO_RECONCILE_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Only one block request may run at a time, so a double click cannot start two
 /// elevations with different durations.
@@ -1016,6 +998,25 @@ fn helper_clear(args: &[String]) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// One-shot startup recovery, run from the Tauri setup hook exactly once per
+// launch rather than from status polling.
+//
+// A reboot keeps `/etc/hosts` and the deadline but kills the watcher, so a
+// block left behind can never lift itself: an armed one runs out its countdown
+// with nobody to lift it, and one whose deadline already passed stays on
+// indefinitely. The elevated `resume` path handles both — it re-arms the
+// watcher for a live session and disarms a session whose deadline has passed —
+// as well as replaying an interrupted transaction.
+fn reconcile_leftover_block() {
+    if blocker::pending_block() == blocker::Pending::None {
+        return;
+    }
+    if let Err(error) = elevate(&["resume".to_string()]) {
+        eprintln!("Startup recovery did not finish: {error}");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Privileged startup reconciliation: migrate legacy files, reconcile an
 // interrupted transaction, then restore the watcher for a live session.
 fn helper_resume() -> Result<(), String> {
@@ -1088,6 +1089,13 @@ fn main() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
+        // Recover any block a restart left behind before the UI is used. The
+        // work involves an elevation prompt, so it runs off the main thread and
+        // the window opens immediately.
+        .setup(|_app| {
+            std::thread::spawn(reconcile_leftover_block);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             load_state,
             save_state,
