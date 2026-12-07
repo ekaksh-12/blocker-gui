@@ -219,7 +219,6 @@ fn save_state(app: AppHandle, state: AppState) -> Result<(), String> {
 fn block_status() -> BlockStatus {
     // Read one authoritative snapshot instead of mixing a persisted preference
     // file with session state: those can disagree while a block is running.
-    //
     // `session_view` reads the published status record, which the unprivileged
     // desktop process is allowed to read. The privileged `session.json` is
     // root-only, and treating its permission error as "no block" was exactly
@@ -246,6 +245,19 @@ fn block_status() -> BlockStatus {
     };
     let recovery_error = blocker::recovery_error().or_else(|| view.error.clone());
 
+    // Auto-reconcile when a block was left behind after a reboot (RecoveryRequired).
+    // The hosts file and deadline survive the reboot, but the watcher process dies,
+    // so the block can never lift on its own. Attempt reconciliation immediately
+    // so the block can continue its countdown normally.
+    let auto_reconciled = if view.recovery_required {
+        tauri::async_runtime::spawn_blocking(move || elevate(&["resume".to_string()]))
+            .await
+            .map_err(|error| error.to_string())
+            .ok()
+    } else {
+        None
+    };
+
     BlockStatus {
         active,
         remaining: if active { view.remaining } else { 0 },
@@ -264,15 +276,16 @@ fn block_status() -> BlockStatus {
         state: phase_name(view.phase).to_string(),
         pending: view.pending,
         watcher_ready: view.watcher_ready,
-        recovery_required: view.recovery_required,
+        recovery_required: view.recovery_required || auto_reconciled.is_some(),
         status_error: view.error,
         focus_page_error: blocker::focus_page_error(),
     }
 }
 
-/// Ask the core whether the running session already satisfies a request. This
-/// compares mode, canonical domains, deadline and the real hosts-file state; the
-/// frontend must not decide reuse from duration alone.
+// ---------------------------------------------------------------------------
+// Ask the core whether the running session already satisfies a request. This
+// compares mode, canonical domains, deadline and the real hosts-file state; the
+// frontend must not decide reuse from duration alone.
 #[tauri::command]
 fn block_satisfies(seconds: u64, sites: Vec<String>, mode: String) -> Option<u64> {
     let mode = blocker::Mode::parse(&mode)?;
@@ -280,9 +293,10 @@ fn block_satisfies(seconds: u64, sites: Vec<String>, mode: String) -> Option<u64
     blocker::existing_block_satisfies(seconds, &domains, mode)
 }
 
-/// Reconcile a block left behind by a reboot or a crash: the hosts file and the
-/// deadline survive, but the watcher that lifts the block and serves the focus
-/// page does not. Reports what it did so the UI can say so.
+// ---------------------------------------------------------------------------
+// Reconcile a block left behind by a reboot or a crash: the hosts file and the
+// deadline survive, but the watcher that lifts the block and serves the focus
+// page does not. Reports what it did so the UI can say so.
 #[tauri::command]
 async fn reconcile_block() -> Result<String, String> {
     // `pending_block` is read-only. Migration, journal reconciliation and
@@ -436,7 +450,7 @@ fn elevate(args: &[String]) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+    format!("'{}'", value.replace('\'', "\\'\\'"))
 }
 
 #[cfg(target_os = "windows")]
@@ -593,7 +607,7 @@ async fn apply_block(
     .map_err(|error| error.to_string())?
 }
 
-/// Ask an elevated helper to prove it can reach the hosts file without changing
+/// Ask an elevated helper to prove it can read the hosts file without changing
 /// it. A permission test must never replace a running block.
 #[tauri::command]
 async fn test_elevation() -> Result<(), String> {
@@ -602,18 +616,8 @@ async fn test_elevation() -> Result<(), String> {
         .map_err(|error| error.to_string())?
 }
 
-/// Only one block request may run at a time, so a double click cannot start two
-/// elevations with different durations.
-static BLOCK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-
-struct InFlight;
-
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        BLOCK_IN_FLIGHT.store(false, Ordering::SeqCst);
-    }
-}
-
+// ---------------------------------------------------------------------------
+// Clear a block (requires the keystroke passphrase).
 #[tauri::command]
 async fn clear_block(keystrokes: u64, session_id: Option<String>) -> Result<(), String> {
     // Same rule the elevated helper applies; checked here too so a locked early
@@ -787,9 +791,7 @@ fn run_elevated_helper(args: &[String]) -> i32 {
             }
         },
         Some("passphrase_len") => match args.get(1).map(|value| value.parse::<u16>()) {
-            Some(Ok(len))
-                if (blocker::PASSPHRASE_LEN_MIN..=blocker::PASSPHRASE_LEN_MAX).contains(&len) =>
-            {
+            Some(Ok(len)) if (blocker::PASSPHRASE_LEN_MIN..=blocker::PASSPHRASE_LEN_MAX).contains(&len) => {
                 match blocker::save_passphrase_len(len) {
                     Ok(()) => 0,
                     Err(error) => {
@@ -823,7 +825,6 @@ fn run_elevated_helper(args: &[String]) -> i32 {
 }
 
 /// The launcher this binary must use for every watcher it starts.
-///
 /// This executable only recognises `--elevated wait <session>`; any other
 /// argument falls through to ordinary Tauri initialisation and would open a GUI
 /// window instead of a watcher.
@@ -837,9 +838,9 @@ fn spawn_watcher_process(session: &str) -> Result<(), String> {
         .map_err(|error| format!("Could not start the unlock watcher: {error}"))
 }
 
-/// Roll back a failed replacement and restore the previous session's ability to
-/// expire automatically.
-///
+// ---------------------------------------------------------------------------
+// Roll back a failed replacement and restore the previous session's ability to
+// expire automatically.
 /// This delegates to the shared watcher-aware rollback in the core library, and
 /// supplies this binary's own watcher command line so the restored session can
 /// actually be watched. The outcome is logged; a pending recovery is already
@@ -861,14 +862,15 @@ fn rollback_and_restore(session: &str) -> blocker::RecoveryOutcome {
     }
 }
 
-/// `apply <seconds> <domains-file> <mode> [deadline-unix-seconds]`
-///
+// ---------------------------------------------------------------------------
+// `apply <seconds> <domains-file> <mode> [deadline-unix-seconds]`
 /// Runs inside the elevated helper. Every argument is validated strictly: an
-/// invalid mode must never silently become a blacklist, and a malformed deadline
-/// must never silently become "no deadline".
+// invalid mode must never silently become a blacklist, and a malformed deadline
+// must never silently become "no deadline".
 fn helper_apply(args: &[String]) -> Result<(), String> {
     if args.len() < 3 || args.len() > 4 {
-        return Err("The elevated block request had the wrong number of arguments.".to_string());
+        return Err("The elevated block request had the wrong number of arguments."
+            .to_string());
     }
 
     let seconds = args[0]
@@ -894,7 +896,8 @@ fn helper_apply(args: &[String]) -> Result<(), String> {
     // list would block nothing in blacklist mode and the entire bundled list in
     // whitelist mode.
     let Some(raw) = raw else {
-        return Err("Could not read the domain list; the block was not started.".to_string());
+        return Err("Could not read the domain list; the block was not started."
+            .to_string())
     };
 
     // Validate every domain at the privileged boundary — never trust the
@@ -923,9 +926,7 @@ fn helper_apply(args: &[String]) -> Result<(), String> {
                 format!("Malformed absolute deadline '{value}'; the block was not started.")
             })?;
             if parsed == 0 {
-                return Err(
-                    "Malformed absolute deadline; the block was not started.".to_string(),
-                );
+                return Err("Malformed absolute deadline; the block was not started.".to_string());
             }
             Some(parsed)
         }
@@ -952,12 +953,14 @@ fn helper_apply(args: &[String]) -> Result<(), String> {
     if let Err(error) = spawn_watcher_process(&session) {
         eprintln!("{error}. Rolling back.");
         rollback_and_restore(&session);
-        return Err("Could not start the unlock watcher; the block was not started.".to_string());
+        return Err("Could not start the unlock watcher; the block was not started."
+            .to_string());
     }
     if !blocker::wait_for_watcher_ready(&session, Duration::from_secs(10)) {
         eprintln!("The unlock watcher did not start. Rolling back.");
         rollback_and_restore(&session);
-        return Err("The unlock watcher did not start; the block was not started.".to_string());
+        return Err("The unlock watcher did not start; the block was not started."
+            .to_string());
     }
 
     commit_session(&session)
@@ -968,7 +971,8 @@ fn commit_session(session: &str) -> Result<(), String> {
         Ok(true) => Ok(()),
         Ok(false) => {
             rollback_and_restore(session);
-            Err("The block transaction could not be committed; nothing was changed.".to_string())
+            Err("The block transaction could not be committed; nothing was changed."
+                .to_string())
         }
         Err(error) => {
             rollback_and_restore(session);
@@ -977,13 +981,14 @@ fn commit_session(session: &str) -> Result<(), String> {
     }
 }
 
-/// `clear <keystrokes> [expected-session-id]`
-///
-/// The passphrase check and the disarm happen under one exclusive lock, so no
-/// other process can replace the session in between.
+// ---------------------------------------------------------------------------
+// `clear <keystrokes> [expected-session-id]`
+// The passphrase check and the disarm happen under one exclusive lock, so no
+// other process can replace the session in between.
 fn helper_clear(args: &[String]) -> Result<(), String> {
     if args.is_empty() || args.len() > 2 {
-        return Err("The elevated stop request had the wrong number of arguments.".to_string());
+        return Err("The elevated stop request had the wrong number of arguments."
+            .to_string());
     }
     let typed = args[0]
         .parse::<u64>()
@@ -993,8 +998,9 @@ fn helper_clear(args: &[String]) -> Result<(), String> {
         .map_err(|error| format!("Could not clear the block: {error}"))
 }
 
-/// Privileged startup reconciliation: migrate legacy files, reconcile an
-/// interrupted transaction, then restore the watcher for a live session.
+// ---------------------------------------------------------------------------
+// Privileged startup reconciliation: migrate legacy files, reconcile an
+// interrupted transaction, then restore the watcher for a live session.
 fn helper_resume() -> Result<(), String> {
     let state = blocker::reconcile_startup()
         .map_err(|error| format!("Could not reconcile the previous block: {error}"))?;
@@ -1024,8 +1030,9 @@ fn helper_resume() -> Result<(), String> {
     }
 }
 
-/// Prove the elevated helper can read the hosts file and write beside it, with
-/// no change to the hosts file itself.
+// ---------------------------------------------------------------------------
+// Prove the elevated helper can read the hosts file and write beside it, with
+// no change to the hosts file itself.
 fn probe_permissions() -> Result<(), String> {
     // Validate the privileged state directory before anything else uses it.
     blocker::paths::ensure_state_dir().map_err(|error| {
