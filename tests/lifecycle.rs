@@ -2081,3 +2081,43 @@ fn concurrent_domain_edits_are_serialised() {
         40
     );
 }
+
+/// A window with a named deadline (a pomodoro phase, a schedule) owns its end:
+/// reusing a session that runs past that deadline would keep the sites blocked
+/// after the window is over, which is exactly what a break must not do.
+#[test]
+fn a_named_window_never_reuses_a_session_that_ends_later() {
+    let _sandbox = Sandbox::new("reuse-window");
+    let first = arm_block_reusing(1800, None, &domains(&["youtube.com"]), Mode::Blacklist)
+        .expect("first arm");
+    mark_watcher_ready_for_tests(&first.session_id);
+    assert!(finalize_transaction(&first.session_id).expect("finalize"));
+    let end = session_view().ends_at;
+    assert!(end > 0, "the running session has a deadline");
+
+    let earlier = arm_block_reusing(
+        600,
+        Some(end - 600),
+        &domains(&["youtube.com"]),
+        Mode::Blacklist,
+    )
+    .expect("shorter window");
+    assert!(
+        !earlier.reused,
+        "a window ending before the running session must replace it"
+    );
+    assert_ne!(earlier.session_id, first.session_id);
+
+    mark_watcher_ready_for_tests(&earlier.session_id);
+    assert!(finalize_transaction(&earlier.session_id).expect("finalize"));
+    let same_end = session_view().ends_at;
+    let same = arm_block_reusing(
+        600,
+        Some(same_end),
+        &domains(&["youtube.com"]),
+        Mode::Blacklist,
+    )
+    .expect("same window");
+    assert!(same.reused, "the same window to the second is reusable");
+    assert_eq!(same.session_id, earlier.session_id);
+}

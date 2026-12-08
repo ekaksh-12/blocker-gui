@@ -157,3 +157,21 @@ test("a disabled window or a matching start and end never fires", () => {
     null,
   );
 });
+
+test("a finished phase completes even when its block vanished in the same tick", () => {
+  // The block lifting at the deadline is what a finished focus looks like. The
+  // old order treated it as "session changed" and froze the phase at 00:00 with
+  // no break, no history entry and no next phase.
+  assert.equal(app.tickAction(true, 0, "sess-1", null), "complete");
+  assert.equal(app.tickAction(true, -2, "sess-1", "sess-2"), "complete");
+});
+
+test("a block that ends before the phase keeps the countdown running", () => {
+  // A shorter block than the focus phase, or one stopped by hand: the timer is
+  // not the block's to kill.
+  assert.equal(app.tickAction(true, 90, "sess-1", null), "detach");
+  assert.equal(app.tickAction(true, 90, "sess-1", "sess-2"), "detach");
+  assert.equal(app.tickAction(true, 90, "sess-1", "sess-1"), "tick");
+  assert.equal(app.tickAction(true, 90, null, null), "tick");
+  assert.equal(app.tickAction(false, 0, "sess-1", null), "idle");
+});

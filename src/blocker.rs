@@ -2223,9 +2223,12 @@ fn arm_block_outcome(
 /// Privileged reuse test: the running session must cover the request in mode,
 /// canonical domain set and deadline.
 ///
-/// For a schedule the caller supplies the absolute deadline; the session then
-/// has to run at least to that exact instant. Reusing a session that would end
-/// earlier would shorten the scheduled window.
+/// For a schedule or a pomodoro phase the caller supplies the absolute deadline
+/// of the window it is blocking for, and the session has to end with that
+/// window. Reusing a session that ended earlier would shorten the window;
+/// reusing one that ends later would keep blocking past it — into a break, or
+/// past the end of a schedule — so only a session ending at the same instant is
+/// reusable.
 fn existing_block_satisfies_locked(
     requested_seconds: u64,
     requested_domains: &[String],
@@ -2256,7 +2259,9 @@ fn existing_block_satisfies_locked(
         return Ok(None);
     }
     let covers = match absolute_deadline {
-        Some(deadline) => state.unlock_at >= deadline,
+        // Two seconds of slack absorbs the rounding between the caller's
+        // millisecond clock and the whole-second deadline stored here.
+        Some(deadline) => state.unlock_at.abs_diff(deadline) <= 2,
         None => state.unlock_at.saturating_sub(now) >= requested_seconds,
     };
     if covers {

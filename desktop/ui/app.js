@@ -220,49 +220,88 @@ async function startTimer() {
   // cancelled or failed elevation never leaves a running timer with no block.
   // blockFor reports success explicitly; it never throws.
   if (timer.phase === "focus" && state.settings.autoBlock) {
-    const blocked = await blockFor(timer.remaining);
+    // One window for both: the phase end is fixed before the elevation prompt
+    // and reused as the countdown's deadline, so however long the password
+    // prompt takes the block and the timer still finish at the same instant.
+    // Setting the deadline after the prompt would hand the phase extra time
+    // with no block behind it.
+    const endsAt = Date.now() + timer.remaining * 1000;
+    const blocked = await blockFor(timer.remaining, endsAt, "focus");
     if (!blocked) return;
+    timer.deadline = endsAt;
+  } else {
+    timer.deadline = Date.now() + timer.remaining * 1000;
   }
-
-  timer.deadline = Date.now() + timer.remaining * 1000;
   timer.running = true;
   timer.sessionId = block.sessionId;
   renderTimer();
 }
 
-function resetTimer() {
+/* Abandoning a focus phase abandons its block too. The block is what keeps the
+   sites offline, so leaving it armed would carry the block into the break that
+   follows. This goes through the normal stop path, which honours the passphrase
+   and asks for approval; cancelling keeps the phase running as it was. */
+async function endFocusBlock() {
+  if (!block.active) return true;
+  await stopBlock();
+  return !block.active;
+}
+
+async function resetTimer() {
+  if (timer.phase === "focus" && !(await endFocusBlock())) return;
   timer.running = false;
   timer.total = phaseDuration(timer.phase);
   timer.remaining = timer.total;
   renderTimer();
 }
 
-function skipPhase() {
+async function skipPhase() {
+  if (timer.phase === "focus" && !(await endFocusBlock())) return;
   timer.running = false;
   advance(false);
   renderTimer();
 }
 
+/* What one timer tick should do. A finished phase always completes, even when
+   the block it was linked to disappeared in the same tick: the block ending is
+   what a finished focus looks like, so treating it as "session changed" used to
+   freeze the phase at 00:00 with no break and no history entry. */
+function tickAction(running, remaining, linkedSessionId, currentSessionId) {
+  if (!running) return "idle";
+  if (remaining <= 0) return "complete";
+  if (linkedSessionId && linkedSessionId !== currentSessionId) return "detach";
+  return "tick";
+}
+
 function tick() {
   if (!timer.running) return;
-  // Sync: if the block session changed, stop the timer.
-  if (timer.sessionId && timer.sessionId !== block.sessionId) {
-    timer.running = false;
-    timer.remaining = 0;
-    timer.sessionId = null;
-    renderTimer();
-    return;
-  }
   const remaining = Math.round((timer.deadline - Date.now()) / 1000);
-  if (remaining > 0) {
-    if (remaining !== timer.remaining) {
-      timer.remaining = remaining;
-      renderTimer();
-    }
-    return;
+  switch (tickAction(timer.running, remaining, timer.sessionId, block.sessionId)) {
+    case "idle":
+      return;
+    case "complete":
+      timer.remaining = 0;
+      timer.sessionId = null;
+      completePhase();
+      return;
+    case "detach":
+      // The block can end before the phase does (a shorter block was running
+      // when the focus started, or it was stopped by hand). The phase owns its
+      // own countdown: keep timing and say so once.
+      timer.sessionId = null;
+      toast(
+        timer.phase === "focus"
+          ? "The focus block ended early — the timer keeps running."
+          : "The block changed — the timer keeps running.",
+      );
+      break;
+    default:
+      break;
   }
-  timer.remaining = 0;
-  completePhase();
+  if (remaining !== timer.remaining) {
+    timer.remaining = remaining;
+    renderTimer();
+  }
 }
 
 function completePhase() {
@@ -459,7 +498,7 @@ function paintMode() {
 
 /* Resolves to true only when the block is actually in the hosts file. Callers
    must check it: a rejected password prompt or an empty site list is failure. */
-async function blockFor(seconds, absoluteDeadline = null) {
+async function blockFor(seconds, absoluteDeadline = null, origin = "manual") {
   if (!state.sites.length) {
     toast("Add a site before blocking.", true);
     return false;
@@ -485,8 +524,11 @@ async function blockFor(seconds, absoluteDeadline = null) {
     const request = buildBlockRequest(wanted, absoluteDeadline, sites, mode);
 
     // Advisory only: the privileged backend repeats this decision under its
-    // lock and reuses or replaces the session atomically.
-    if (block.active) {
+    // lock and reuses or replaces the session atomically. A request that names
+    // an absolute deadline (a pomodoro phase or a schedule window) must never
+    // reuse a shorter-lived or longer-lived session: the block has to end with
+    // the window it belongs to, otherwise it keeps blocking into a break.
+    if (block.active && absoluteDeadline === null) {
       const observed = block.sessionId;
       try {
         const remaining = await invoke("block_satisfies", { seconds: wanted, sites, mode });
@@ -501,7 +543,7 @@ async function blockFor(seconds, absoluteDeadline = null) {
     }
 
     await invoke("apply_block", request);
-    toast(absoluteDeadline ? "Scheduled block started." : `Blocked for ${formatMinutes(wanted / 60)}`);
+    toast(origin === "schedule" ? "Scheduled block started." : `Blocked for ${formatMinutes(wanted / 60)}`);
     await refreshStatus();
     if (!block.active && block.state === "pending") {
       toast("The block was written but its watcher has not confirmed yet.", true);
@@ -855,7 +897,7 @@ async function scheduleTick() {
   renderSchedules();
 
   for (const { key, seconds, endsAt } of pending) {
-    const blocked = await blockFor(seconds, endsAt);
+    const blocked = await blockFor(seconds, endsAt, "schedule");
     if (blocked) {
       appliedWindows.add(key);
       scheduleRetryAt.delete(key);
