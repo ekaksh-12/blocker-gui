@@ -149,6 +149,27 @@ fn state_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("state.json"))
 }
 
+/// Identity of the binary that is running. Shown in the sidebar so a stale
+/// install is obvious without inspecting files.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BuildInfo {
+    version: &'static str,
+    commit: &'static str,
+    built_at: u64,
+}
+
+#[tauri::command]
+fn build_info() -> BuildInfo {
+    BuildInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        commit: option_env!("BLOCKER_GIT_COMMIT").unwrap_or("unknown"),
+        built_at: option_env!("BLOCKER_BUILT_AT")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0),
+    }
+}
+
 #[tauri::command]
 fn load_state(app: AppHandle) -> Result<AppState, String> {
     let path = state_path(&app)?;
@@ -1095,6 +1116,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            build_info,
             load_state,
             save_state,
             block_status,

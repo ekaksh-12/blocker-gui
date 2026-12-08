@@ -1492,6 +1492,31 @@ function wire() {
   });
 }
 
+// Names the binary that is running: version and commit, then the build time on
+// its own line so the narrow sidebar never breaks the date in half.
+function buildLineText(info) {
+  if (!info || !info.version) return "Version unavailable";
+  const head = `v${info.version} · ${info.commit || "unknown"}`;
+  if (!info.builtAt) return head;
+  const built = new Date(Number(info.builtAt) * 1000);
+  const when = built.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  return `${head}\nbuilt ${when}`;
+}
+
+async function showBuildLine() {
+  const line = document.getElementById("buildLine");
+  try {
+    const info = await invoke("build_info");
+    if (!line) return;
+    line.textContent = buildLineText(info);
+    if (info && info.builtAt) {
+      line.title = `Blocker v${info.version} · ${info.commit} · built ${new Date(Number(info.builtAt) * 1000).toLocaleString()}`;
+    }
+  } catch (error) {
+    /* older core without build_info */
+  }
+}
+
 async function boot() {
   try {
     const loaded = await invoke("load_state");
@@ -1519,6 +1544,7 @@ async function boot() {
     /* older core without the passphrase setting */
   }
 
+  await showBuildLine();
   wire();
   await reconcileBlock();
   timer.total = phaseDuration("focus");

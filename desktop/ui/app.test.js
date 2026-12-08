@@ -158,6 +158,14 @@ test("a disabled window or a matching start and end never fires", () => {
   );
 });
 
+test("the build line names the version, commit and build time on two lines", () => {
+  const text = app.buildLineText({ version: "0.2.5", commit: "abc1234", builtAt: 1765200000 });
+  assert.deepEqual(text.split("\n").length, 2, text);
+  assert.ok(text.startsWith("v0.2.5 · abc1234\nbuilt "), text);
+  assert.equal(app.buildLineText({ version: "0.2.5" }), "v0.2.5 · unknown");
+  assert.equal(app.buildLineText(null), "Version unavailable");
+});
+
 test("a finished phase completes even when its block vanished in the same tick", () => {
   // The block lifting at the deadline is what a finished focus looks like. The
   // old order treated it as "session changed" and froze the phase at 00:00 with

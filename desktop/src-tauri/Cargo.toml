@@ -28,8 +28,12 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Fat and thin LTO both fail on some rustc/LLVM builds ("failed to parse bitcode
+# for LTO module", or a rustc SIGSEGV), which made a plain `cargo build
+# --release` unusable on those machines. LTO stays off so the documented build
+# works everywhere; symbols are still stripped.
 [profile.release]
-lto = true
+lto = false
 codegen-units = 1
 strip = true
 opt-level = "s"

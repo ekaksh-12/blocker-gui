@@ -172,6 +172,15 @@ input {
   font-size: 11.5px;
 }
 
+.build-line {
+  margin: 10px 2px 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+  text-align: center;
+  white-space: pre-line;
+}
+
 /* ------------------------------------------------------------------ content */
 
 .content {
