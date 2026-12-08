@@ -167,6 +167,45 @@ function setView(name) {
 
 /* ------------------------------------------------------------------- timer */
 
+const RING_CIRCUMFERENCE = 2 * Math.PI * 124;
+
+/* The arc is drawn from the deadline in milliseconds and repainted on every
+   animation frame, so it sweeps continuously like the second hand of a
+   mechanical watch. Driving it from the whole-second label made it jump once a
+   second, which is what looked blocky. */
+function ringOffsetFor(fraction) {
+  const clamped = Math.min(1, Math.max(0, fraction));
+  return String(RING_CIRCUMFERENCE * (1 - clamped));
+}
+
+function paintRing() {
+  const ring = $("ringProgress");
+  if (!ring) return;
+  const progress =
+    timer.running && timer.total > 0
+      ? 1 - Math.max(0, timer.deadline - Date.now()) / (timer.total * 1000)
+      : timer.total > 0
+        ? 1 - timer.remaining / timer.total
+        : 0;
+  ring.style.strokeDashoffset = ringOffsetFor(progress);
+  ring.classList.toggle("is-break", timer.phase !== "focus");
+}
+
+let ringFrame = 0;
+
+function ringFrameStep() {
+  ringFrame = 0;
+  paintRing();
+  if (timer.running) ringFrame = requestAnimationFrame(ringFrameStep);
+}
+
+/* One loop at a time, and only while the clock is actually moving. */
+function animateRing() {
+  if (ringFrame || !timer.running) return;
+  if (typeof requestAnimationFrame !== "function") return;
+  ringFrame = requestAnimationFrame(ringFrameStep);
+}
+
 function renderTimer() {
   const label = phaseLabel(timer.phase);
   $("phasePill").textContent = label;
@@ -174,11 +213,8 @@ function renderTimer() {
   $("timerText").textContent = formatClock(timer.remaining);
   $("timerSub").textContent = timer.running ? (timer.phase === "focus" ? "focusing" : "resting") : "ready";
 
-  const progress = timer.total > 0 ? 1 - timer.remaining / timer.total : 0;
-  const circumference = 2 * Math.PI * 124;
-  const ring = $("ringProgress");
-  ring.style.strokeDashoffset = String(circumference * (1 - progress));
-  ring.classList.toggle("is-break", timer.phase !== "focus");
+  paintRing();
+  animateRing();
 
   $("startBtn").textContent = timer.running
     ? "Pause"

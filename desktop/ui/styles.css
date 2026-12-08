@@ -323,7 +323,9 @@ input {
   stroke: var(--accent);
   stroke-dasharray: 779.1;
   stroke-dashoffset: 779.1;
-  transition: stroke-dashoffset 0.3s linear, stroke 0.25s ease;
+  /* The sweep is animated per frame in script, so the arc tracks the clock
+     exactly instead of easing behind it. Only the phase colour eases. */
+  transition: stroke 0.25s ease;
 }
 
 .ring-progress.is-break {
