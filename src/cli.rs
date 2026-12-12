@@ -4,8 +4,9 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use crate::blocker::{
-    StartupState, Unit, finalize_transaction, kill_all, reconcile_startup, set_block, set_unblock,
-    show_status, spawn_watcher, wait_for_watcher_ready, wait_unlock,
+    FinalizeOutcome, StartupState, Unit, finalize_transaction_detailed, kill_all,
+    reconcile_startup, set_block, set_unblock, show_status, spawn_watcher, wait_for_watcher_ready,
+    wait_unlock,
 };
 use crate::hosts::{
     Mode, add_domain, list_domains, normalize_domain, preview_repair_with_fingerprint,
@@ -174,9 +175,21 @@ impl Cli {
                         eprintln!("Watcher did not become ready in time");
                         std::process::exit(1);
                     }
-                    if let Err(error) = finalize_transaction(&session) {
-                        eprintln!("Failed to finalize transaction: {}", error);
-                        std::process::exit(1);
+                    // Report the real outcome: a refused or pending finalisation
+                    // is not a recovered block.
+                    match finalize_transaction_detailed(&session) {
+                        Ok(outcome) if outcome.is_committed() => {}
+                        Ok(outcome @ FinalizeOutcome::Superseded) => {
+                            println!("{}", outcome.describe());
+                        }
+                        Ok(outcome) => {
+                            eprintln!("{}", outcome.describe());
+                            std::process::exit(1);
+                        }
+                        Err(error) => {
+                            eprintln!("Failed to finalise the transaction: {}", error);
+                            std::process::exit(1);
+                        }
                     }
                 }
                 Err(error) => {

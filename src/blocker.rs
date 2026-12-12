@@ -361,6 +361,10 @@ fn publish_status(
     watcher_ready: bool,
     recovery_required: bool,
 ) -> io::Result<()> {
+    #[cfg(all(debug_assertions, feature = "test-overrides"))]
+    if std::env::var_os("BLOCKER_FAIL_STATUS_PUBLISH").is_some() {
+        return Err(io::Error::other("injected status publication failure"));
+    }
     PublicStatus::from_state(state, pending, watcher_ready, recovery_required).publish()
 }
 
@@ -739,6 +743,10 @@ enum TxStage {
     /// The durable commit point was reached: the session is authoritative and
     /// may never be rolled back again. Only idempotent cleanup remains.
     Committed,
+    /// The transaction was rolled back: the previous state is restored and only
+    /// file cleanup remains. A replay must finish that cleanup, never roll the
+    /// restored state back over the failed replacement again.
+    RolledBack,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -840,22 +848,52 @@ fn clear_transaction_files() -> io::Result<()> {
     // Remove the journal FIRST. If this fails, do NOT continue deleting
     // the recovery backups — the surviving journal must retain all recovery
     // material for safe reconciliation on next startup.
-    let journal_removed = match fs::remove_file(paths::transaction_path()) {
-        Ok(()) => true,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-        Err(error) => {
-            failures.push(format!("{}: {error}", paths::transaction_path().display()));
-            false
+    #[cfg(all(debug_assertions, feature = "test-overrides"))]
+    let injected_journal_failure = std::env::var_os("BLOCKER_FAIL_REMOVE_JOURNAL").is_some();
+    #[cfg(not(all(debug_assertions, feature = "test-overrides")))]
+    let injected_journal_failure = false;
+
+    let journal_removed = if injected_journal_failure {
+        failures.push(format!(
+            "{}: injected removal failure",
+            paths::transaction_path().display()
+        ));
+        false
+    } else {
+        match fs::remove_file(paths::transaction_path()) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(error) => {
+                failures.push(format!("{}: {error}", paths::transaction_path().display()));
+                false
+            }
         }
     };
     sync_state_dir();
 
     // Only delete backup files if journal removal succeeded.
     if journal_removed {
-        for path in [
-            paths::transaction_hosts_path(),
-            paths::transaction_domains_path(),
+        for (path, switch) in [
+            (
+                paths::transaction_hosts_path(),
+                "BLOCKER_FAIL_REMOVE_HOSTS_BACKUP",
+            ),
+            (
+                paths::transaction_domains_path(),
+                "BLOCKER_FAIL_REMOVE_DOMAINS_BACKUP",
+            ),
         ] {
+            #[cfg(all(debug_assertions, feature = "test-overrides"))]
+            let injected = std::env::var_os(switch).is_some();
+            #[cfg(not(all(debug_assertions, feature = "test-overrides")))]
+            let injected = {
+                let _ = switch;
+                false
+            };
+            if injected {
+                failures.push(format!("{}: injected removal failure", path.display()));
+                continue;
+            }
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1103,6 +1141,25 @@ fn abort_transaction_locked() -> Result<RolledBack, RollbackFailure> {
             )));
         }
     };
+    // The commit point is one-way. This is defence in depth for the invariant
+    // above: the internal abort must be unable to reverse a committed session
+    // even if a future caller asks it to.
+    if journal.stage == TxStage::Committed {
+        return Err(RollbackFailure::Conflict(
+            "The transaction is committed; a committed block is never rolled back.".to_string(),
+        ));
+    }
+    if journal.stage == TxStage::RolledBack {
+        // This rollback already restored everything; only file cleanup is left.
+        let mut warnings = Vec::new();
+        if let Err(error) = clear_transaction_files() {
+            warnings.push(error.to_string());
+        }
+        return Ok(RolledBack {
+            state: RolledBackState::Nothing,
+            warnings,
+        });
+    }
 
     let now = now_secs();
     let previous = journal.previous_state.clone();
@@ -1189,6 +1246,9 @@ fn abort_transaction_locked() -> Result<RolledBack, RollbackFailure> {
                 record_recovery_error(&format!(
                     "The session status could not be published ({error}); the block itself is unaffected."
                 ));
+                warnings.push(format!(
+                    "The restored session's status could not be published ({error}); it needs display repair."
+                ));
                 true
             } else {
                 false
@@ -1209,6 +1269,19 @@ fn abort_transaction_locked() -> Result<RolledBack, RollbackFailure> {
             &warnings,
             failures,
             "A failed block could not be fully rolled back; the transaction journal was kept for recovery",
+        ));
+    }
+
+    // The restoration above is complete and verified. Record that before any
+    // file is deleted: if the cleanup then fails, the journal says "this
+    // rollback is finished", and the next startup finishes the cleanup instead
+    // of replaying the rollback over the state it just restored.
+    if let Err(error) = update_journal_stage(TxStage::RolledBack) {
+        failures.push(format!("rollback marker: {error}"));
+        return Err(fail_rollback(
+            &warnings,
+            failures,
+            "A failed block was restored, but the finished rollback could not be recorded; the transaction journal was kept",
         ));
     }
 
@@ -1274,6 +1347,16 @@ fn recover_interrupted_transaction_locked() -> io::Result<Recovery> {
             publish_status(&journal.next_state, true, watcher_is_ready(&session), true)?;
             Ok(Recovery::AwaitingWatcher(session))
         }
+        TxStage::RolledBack => {
+            // The rollback already happened; only its cleanup is left, and it
+            // must never run the abort again.
+            if let Err(error) = clear_transaction_files() {
+                record_recovery_error(&format!(
+                    "A finished rollback could not be cleaned up: {error}"
+                ));
+            }
+            Ok(Recovery::RolledBack)
+        }
         TxStage::Committed => {
             // Past the commit point the session is authoritative: recovery only
             // finishes its cleanup and never rolls it back.
@@ -1284,6 +1367,11 @@ fn recover_interrupted_transaction_locked() -> io::Result<Recovery> {
                     record_recovery_error(&format!(
                         "The committed block was cleaned up incompletely: {error}"
                     ));
+                } else {
+                    // The cleanup that earlier reported a problem has now
+                    // finished, so that stale text must not keep warning the
+                    // user about a file that no longer exists.
+                    clear_recovery_error();
                 }
                 Ok(Recovery::Committed)
             } else {
@@ -1352,76 +1440,174 @@ fn read_trimmed_u64(path: &Path) -> Option<u64> {
 /// fail safely: the journal and its rollback material are still intact, so the
 /// caller may roll back. Everything after it is idempotent cleanup, and a
 /// cleanup failure is reported without ever rolling a committed session back.
-pub fn finalize_transaction(session: &str) -> io::Result<bool> {
+/// Explicit result of finalising a transaction.
+///
+/// A yes/no answer forced callers to report success for "nothing was
+/// committed". Every outcome is named here instead, so the CLI and the desktop
+/// helper can tell a committed block, a block with a pending watcher, and a
+/// request that was refused apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FinalizeOutcome {
+    /// This call moved the transaction past its commit point.
+    Committed {
+        /// Cleanup problems that leave the block valid but need attention.
+        cleanup_warnings: Vec<String>,
+    },
+    /// The transaction was already committed and the session is healthy.
+    AlreadyCommitted { cleanup_warnings: Vec<String> },
+    /// The session is durable but no live watcher owns it: the block is real and
+    /// will not lift by itself until recovery restores its watcher.
+    RecoveryPending { session: String, reason: String },
+    /// Another session is authoritative; nothing belonging to it was touched.
+    Superseded,
+    /// The session had expired; the block was lifted before its records were
+    /// removed.
+    ExpiredCleared { session: String },
+    /// Nothing was committed and nothing was rolled back.
+    Rejected { reason: String },
+}
+
+impl FinalizeOutcome {
+    /// True only when the requested session is committed and not pending.
+    pub fn is_committed(&self) -> bool {
+        matches!(self, Self::Committed { .. } | Self::AlreadyCommitted { .. })
+    }
+
+    /// Human-readable summary for the CLI, the GUI and the recovery record.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Committed { cleanup_warnings } | Self::AlreadyCommitted { cleanup_warnings } => {
+                let head = if matches!(self, Self::Committed { .. }) {
+                    "the block was committed"
+                } else {
+                    "the block was already committed and is healthy"
+                };
+                if cleanup_warnings.is_empty() {
+                    head.to_string()
+                } else {
+                    format!(
+                        "{head} with cleanup warnings: {}",
+                        cleanup_warnings.join("; ")
+                    )
+                }
+            }
+            Self::RecoveryPending { session, reason } => format!(
+                "the block ({session}) is active but automatic recovery is pending: {reason}"
+            ),
+            Self::Superseded => "another block is authoritative; nothing was changed".to_string(),
+            Self::ExpiredCleared { session } => {
+                format!("the block ({session}) had expired and was lifted")
+            }
+            Self::Rejected { reason } => {
+                format!("the transaction was not committed: {reason}")
+            }
+        }
+    }
+}
+
+/// Finalise a transaction and say exactly what happened.
+///
+/// Readiness and ownership are re-verified here, under the lock, rather than
+/// trusted from the caller: a process that merely spawned a watcher, or a stale
+/// helper acting for an older session, must not be able to commit. A live
+/// watcher is proved by its readiness record (session id plus a live process
+/// instance), not by the session metadata alone.
+///
+/// The commit point is the `Committed` journal stage. Everything before it can
+/// fail safely: the journal and its rollback material are still intact, so the
+/// caller may roll back. Everything after it is idempotent cleanup, and a
+/// cleanup failure is reported without ever rolling a committed session back.
+pub fn finalize_transaction_detailed(session: &str) -> io::Result<FinalizeOutcome> {
     let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
     let Some(journal) = load_journal()? else {
-        return Ok(false);
+        return finalize_without_journal(session);
     };
     if journal.next_state.id() != session {
         // Never finalise somebody else's transaction.
-        return Ok(false);
+        return Ok(FinalizeOutcome::Superseded);
     }
-    if !matches!(
-        journal.stage,
-        TxStage::StateCommitted | TxStage::AwaitingWatcher | TxStage::Committed
-    ) {
-        return Ok(false);
+    match journal.stage {
+        TxStage::Prepared | TxStage::HostsWritten => Ok(FinalizeOutcome::Rejected {
+            reason: "the transaction has not reached its commit point".to_string(),
+        }),
+        TxStage::StateCommitted | TxStage::AwaitingWatcher => {
+            finalize_before_commit(session, &journal)
+        }
+        TxStage::Committed => finalize_committed(session),
+        TxStage::RolledBack => {
+            let mut cleanup_warnings = Vec::new();
+            if let Err(error) = clear_transaction_files() {
+                cleanup_warnings.push(error.to_string());
+            }
+            record_cleanup_result(&cleanup_warnings);
+            Ok(FinalizeOutcome::Rejected {
+                reason: "the transaction was rolled back; only its cleanup remained".to_string(),
+            })
+        }
     }
+}
 
-    // If already committed, just finish cleanup without re-finalising.
-    if journal.stage == TxStage::Committed {
-        // Confirm the current session has not expired.
-        let current = SessionState::read_strict()?;
-        let session_expired = match &current {
-            Some(state) => state.unlock_at <= now_secs() || state.session_id != session,
-            None => true,
-        };
-
-        if session_expired {
-            // Session has expired — perform safe restoration rather than
-            // starting an unnecessary watcher, and retain recovery info.
-            let _ = clear_transaction_files();
-            clear_recovery_error();
-            return Ok(false);
-        }
-
-        // Confirm the correct watcher owns the session.
-        let watcher_owns_session = matches!(current, Some(state) if state.session_id == session);
-        if !watcher_owns_session {
-            // A different session now owns this journal — do not finalise.
-            return Ok(false);
-        }
-
-        // Clear pending markers if still present.
-        if fs::read_to_string(paths::watcher_pending_path())
-            .map(|value| value.trim() == session)
-            .unwrap_or(false)
-        {
-            let _ = fs::remove_file(paths::watcher_pending_path());
-        }
-
-        // Publish accurate public status for the committed session.
-        if let Err(error) = publish_status(&journal.next_state, false, true, false) {
-            // Record the failure but still complete idempotent cleanup.
-            // The status repair remains pending for the next recovery attempt.
-            record_recovery_error(&format!(
-                "Status publication failed during commit finalisation ({error});                the block itself is unaffected."
-            ));
-        }
-
-        // Attempt idempotent cleanup.
-        let _ = clear_transaction_files();
-        clear_recovery_error();
-        return Ok(true);
-    }
-    if !watcher_is_ready(session) {
-        return Ok(false);
-    }
-    // The authoritative record must still be this session: a newer block may
-    // have replaced it while this helper waited for readiness.
+/// Finalise an active session that has no journal left.
+///
+/// The block may well be healthy (the journal is gone after a good commit), so
+/// this publishes its real health instead of inventing a transaction. It never
+/// creates or deletes rollback material.
+fn finalize_without_journal(session: &str) -> io::Result<FinalizeOutcome> {
     match SessionState::read_strict()? {
-        Some(state) if state.session_id == session => {}
-        _ => return Ok(false),
+        Some(state) if state.session_id == session && state.unlock_at <= now_secs() => {
+            // The deadline has passed: lift the block (hosts first) instead of
+            // leaving it behind with nobody to restore it.
+            if rollback_if_session_matches_inner(session)? {
+                Ok(FinalizeOutcome::ExpiredCleared {
+                    session: session.to_string(),
+                })
+            } else {
+                Ok(FinalizeOutcome::Superseded)
+            }
+        }
+        Some(state) if state.session_id == session && state.unlock_at > now_secs() => {
+            let ready = watcher_is_ready(session);
+            publish_status(&state, false, ready, !ready)?;
+            if ready {
+                Ok(FinalizeOutcome::AlreadyCommitted {
+                    cleanup_warnings: Vec::new(),
+                })
+            } else {
+                Ok(FinalizeOutcome::RecoveryPending {
+                    session: session.to_string(),
+                    reason: "the committed session has no live watcher".to_string(),
+                })
+            }
+        }
+        Some(_) => Ok(FinalizeOutcome::Superseded),
+        None => Ok(FinalizeOutcome::Rejected {
+            reason: "no session and no transaction journal".to_string(),
+        }),
+    }
+}
+
+fn finalize_before_commit(
+    session: &str,
+    journal: &TransactionJournal,
+) -> io::Result<FinalizeOutcome> {
+    if !watcher_is_ready(session) {
+        return Ok(FinalizeOutcome::RecoveryPending {
+            session: session.to_string(),
+            reason: "no live watcher has claimed this session".to_string(),
+        });
+    }
+    // The authoritative record must still be this session, and it must still be
+    // worth committing: a newer block may have replaced it while this helper
+    // waited for readiness.
+    match SessionState::read_strict()? {
+        Some(state) if state.session_id == session => {
+            if state.unlock_at <= now_secs() {
+                return Ok(FinalizeOutcome::Rejected {
+                    reason: "the session expired before it could be committed".to_string(),
+                });
+            }
+        }
+        _ => return Ok(FinalizeOutcome::Superseded),
     }
 
     // Pre-commit: a failure here leaves every rollback file in place.
@@ -1438,18 +1624,36 @@ pub fn finalize_transaction(session: &str) -> io::Result<bool> {
     }
     update_journal_stage(TxStage::Committed)?;
 
-    // Post-commit: cleanup is repeatable and never undoes the commit.
+    let cleanup_warnings = finish_committed_cleanup(session);
+    record_cleanup_result(&cleanup_warnings);
+    Ok(FinalizeOutcome::Committed { cleanup_warnings })
+}
+
+/// Finish the idempotent cleanup of a committed transaction.
+///
+/// Never fails and never rolls anything back: the block is already durable. Each
+/// problem is returned so the caller can keep it visible.
+fn finish_committed_cleanup(session: &str) -> Vec<String> {
     let mut warnings: Vec<String> = Vec::new();
     if fs::read_to_string(paths::watcher_pending_path())
         .map(|value| value.trim() == session)
         .unwrap_or(false)
     {
-        match fs::remove_file(paths::watcher_pending_path()) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => warnings.push(format!(
-                "The pending-watcher marker could not be cleared: {error}"
-            )),
+        #[cfg(all(debug_assertions, feature = "test-overrides"))]
+        let injected_marker_failure = std::env::var_os("BLOCKER_FAIL_PENDING_MARKER").is_some();
+        #[cfg(not(all(debug_assertions, feature = "test-overrides")))]
+        let injected_marker_failure = false;
+
+        if injected_marker_failure {
+            warnings.push("injected pending-watcher marker removal failure".to_string());
+        } else {
+            match fs::remove_file(paths::watcher_pending_path()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => warnings.push(format!(
+                    "The pending-watcher marker could not be cleared: {error}"
+                )),
+            }
         }
     }
 
@@ -1463,12 +1667,72 @@ pub fn finalize_transaction(session: &str) -> io::Result<bool> {
     } else if let Err(error) = clear_transaction_files() {
         warnings.push(error.to_string());
     }
+    warnings
+}
 
-    clear_recovery_error();
-    if !warnings.is_empty() {
+/// Keep a cleanup problem visible without claiming the block is unhealthy.
+fn record_cleanup_result(warnings: &[String]) {
+    if warnings.is_empty() {
+        clear_recovery_error();
+    } else {
         record_recovery_error(&warnings.join("; "));
     }
-    Ok(true)
+}
+
+/// Finish an already-committed transaction: verify the watcher, lift an expired
+/// block before deleting anything, and never roll the session back.
+fn finalize_committed(session: &str) -> io::Result<FinalizeOutcome> {
+    let state = match SessionState::read_strict()? {
+        Some(state) if state.session_id == session => state,
+        Some(_) => return Ok(FinalizeOutcome::Superseded),
+        None => {
+            // No authoritative session left: the journal is only leftover
+            // material, so cleaning it up cannot undo a block.
+            let cleanup_warnings = finish_committed_cleanup(session);
+            record_cleanup_result(&cleanup_warnings);
+            return Ok(FinalizeOutcome::ExpiredCleared {
+                session: session.to_string(),
+            });
+        }
+    };
+
+    if state.unlock_at <= now_secs() {
+        // The deadline passed. The hosts file is restored and verified before the
+        // session, status and journal records are removed.
+        let lifted = rollback_if_session_matches_inner(session)?;
+        return Ok(if lifted {
+            FinalizeOutcome::ExpiredCleared {
+                session: session.to_string(),
+            }
+        } else {
+            FinalizeOutcome::Superseded
+        });
+    }
+
+    if !watcher_is_ready(session) {
+        // The block is real but nothing will lift it: keep the journal and ask
+        // for the watcher to be restored, instead of publishing ready=true.
+        crate::hosts::write_private_file(&paths::watcher_pending_path(), session.as_bytes())?;
+        publish_status(&state, true, false, true)?;
+        return Ok(FinalizeOutcome::RecoveryPending {
+            session: session.to_string(),
+            reason: "the committed session has no live watcher".to_string(),
+        });
+    }
+
+    // Status first: a display problem must not delete the record it describes.
+    publish_status(&state, false, true, false)?;
+    let cleanup_warnings = finish_committed_cleanup(session);
+    record_cleanup_result(&cleanup_warnings);
+    Ok(FinalizeOutcome::AlreadyCommitted { cleanup_warnings })
+}
+
+/// Boolean view of [`finalize_transaction_detailed`].
+///
+/// `true` means the requested session is committed and not pending. Callers that
+/// must report pending recovery use the detailed form.
+pub fn finalize_transaction(session: &str) -> io::Result<bool> {
+    Ok(finalize_transaction_detailed(session)?.is_committed())
 }
 
 /// Detailed result of a rollback, so the caller can report exactly what state
@@ -1485,93 +1749,72 @@ pub struct RollbackOutcome {
     pub warnings: Vec<String>,
 }
 
-/// Roll back a replacement whose watcher never became ready, restoring the
-/// previous valid session when one existed.
-pub fn rollback_transaction_for_session_detailed(session: &str) -> io::Result<RollbackOutcome> {
-    let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
-    if let Some(journal) = load_journal()?
-        && journal.next_state.id() == session
-        && matches!(
-            journal.stage,
-            TxStage::Prepared
-                | TxStage::HostsWritten
-                | TxStage::StateCommitted
-                | TxStage::AwaitingWatcher
-        )
-    {
-        return Ok(match abort_transaction_locked() {
-            Ok(rolled_back) => {
-                let (previous_session, recovery) = match &rolled_back.state {
-                    RolledBackState::Restored(id) => (
-                        Some(id.clone()),
-                        RecoveryOutcome::RolledBack {
-                            session: id.clone(),
-                        },
-                    ),
-                    RolledBackState::ExpiredCleared => {
-                        (None, RecoveryOutcome::ExpiredSessionCleared)
-                    }
-                    RolledBackState::Nothing => (None, RecoveryOutcome::NothingToRollBack),
-                };
-                RollbackOutcome {
-                    rolled_back: true,
-                    previous_session,
-                    recovery,
-                    warnings: rolled_back.warnings,
-                }
+/// The single decision about whether a retained journal may be rolled back for
+/// `session`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RollbackPermission {
+    /// The journal describes this session and has not passed the commit point.
+    Allowed,
+    /// The rollback already happened; only its file cleanup remains.
+    CleanupOnly,
+    /// Nothing may be mutated.
+    Refused(RollbackRefusal),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RollbackRefusal {
+    /// The journal belongs to another transaction.
+    OtherTransaction,
+    /// The transaction passed its durable commit point.
+    AlreadyCommitted,
+}
+
+impl RollbackRefusal {
+    fn reason(self, session: &str) -> String {
+        match self {
+            RollbackRefusal::OtherTransaction => format!(
+                "The transaction journal belongs to a different session; {session} was not rolled back."
+            ),
+            RollbackRefusal::AlreadyCommitted => format!(
+                "The transaction for session {session} reached its commit point; a committed block is never rolled back."
+            ),
+        }
+    }
+}
+
+/// The only place that decides whether a journal may be rolled back.
+///
+/// The match over [`TxStage`] is exhaustive on purpose: a new stage must be
+/// given an explicit decision here instead of inheriting one by accident. The
+/// durable commit point is `Committed`; every earlier stage is still reversible.
+fn rollback_permission(journal: &TransactionJournal, session: &str) -> RollbackPermission {
+    match journal.stage {
+        TxStage::Prepared
+        | TxStage::HostsWritten
+        | TxStage::StateCommitted
+        | TxStage::AwaitingWatcher => {
+            if journal.next_state.id() == session {
+                RollbackPermission::Allowed
+            } else {
+                RollbackPermission::Refused(RollbackRefusal::OtherTransaction)
             }
-            Err(RollbackFailure::Conflict(reason)) => RollbackOutcome {
-                rolled_back: false,
-                previous_session: None,
-                recovery: RecoveryOutcome::RecoveryConflict { reason },
-                warnings: Vec::new(),
-            },
-            Err(RollbackFailure::Failed(reason)) => RollbackOutcome {
-                rolled_back: false,
-                previous_session: None,
-                recovery: RecoveryOutcome::RollbackFailed { reason },
-                warnings: Vec::new(),
-            },
-        });
+        }
+        TxStage::Committed => RollbackPermission::Refused(RollbackRefusal::AlreadyCommitted),
+        TxStage::RolledBack => RollbackPermission::CleanupOnly,
     }
-    // Read the journal explicitly — errors must propagate, not be suppressed.
-    let journal = load_journal()?;
+}
 
-    // If no journal exists, there is no active transaction to roll back.
-    let Some(j) = journal else {
-        return Ok(RollbackOutcome {
-            rolled_back: false,
-            previous_session: None,
-            recovery: RecoveryOutcome::NothingToRollBack,
-            warnings: Vec::new(),
-        });
-    };
-
-    // Roll back only uncommitted transactions.
-    // A retained journal with a committed stage means the session is durable.
-    if matches!(j.stage, TxStage::StateCommitted | TxStage::AwaitingWatcher) {
-        // Committed session: do not roll back.
-        return Ok(RollbackOutcome {
-            rolled_back: false,
-            previous_session: None,
-            recovery: RecoveryOutcome::NothingToRollBack,
-            warnings: Vec::new(),
-        });
+fn no_rollback(warnings: Vec<String>) -> RollbackOutcome {
+    RollbackOutcome {
+        rolled_back: false,
+        previous_session: None,
+        recovery: RecoveryOutcome::NothingToRollBack,
+        warnings,
     }
+}
 
-    // Verify this journal belongs to the requested transaction.
-    if j.next_state.id() != session {
-        // Different transaction: do not interfere.
-        return Ok(RollbackOutcome {
-            rolled_back: false,
-            previous_session: None,
-            recovery: RecoveryOutcome::NothingToRollBack,
-            warnings: Vec::new(),
-        });
-    }
-
-    // Perform the rollback for an uncommitted transaction belonging to this session.
-    Ok(match abort_transaction_locked() {
+fn rolled_back_outcome(result: Result<RolledBack, RollbackFailure>) -> RollbackOutcome {
+    match result {
         Ok(rolled_back) => {
             let (previous_session, recovery) = match &rolled_back.state {
                 RolledBackState::Restored(id) => (
@@ -1602,7 +1845,31 @@ pub fn rollback_transaction_for_session_detailed(session: &str) -> io::Result<Ro
             recovery: RecoveryOutcome::RollbackFailed { reason },
             warnings: Vec::new(),
         },
-    })
+    }
+}
+
+/// Roll back a transaction of `session` that never reached its commit point.
+///
+/// The journal is read once, under the exclusive lock, and a read error reaches
+/// the caller: a journal that cannot be read is never treated as "no
+/// transaction". Whether the journal may be rolled back is decided in exactly
+/// one place, so a retained journal cannot undo a committed session.
+pub fn rollback_transaction_for_session_detailed(session: &str) -> io::Result<RollbackOutcome> {
+    let _guard = ExclusiveLock::acquire(LOCK_TIMEOUT)?;
+    let Some(journal) = load_journal()? else {
+        return Ok(no_rollback(Vec::new()));
+    };
+    match rollback_permission(&journal, session) {
+        RollbackPermission::Allowed => Ok(rolled_back_outcome(abort_transaction_locked())),
+        RollbackPermission::CleanupOnly => {
+            let mut warnings = Vec::new();
+            if let Err(error) = clear_transaction_files() {
+                warnings.push(error.to_string());
+            }
+            Ok(no_rollback(warnings))
+        }
+        RollbackPermission::Refused(refusal) => Ok(no_rollback(vec![refusal.reason(session)])),
+    }
 }
 
 /// Boolean convenience wrapper around
@@ -2699,14 +2966,22 @@ fn start_and_confirm_watcher(session: &str, launcher: &dyn WatcherLauncher) -> i
             ),
         ));
     }
-    match finalize_transaction(session) {
-        Ok(true) => Ok(()),
-        Ok(false) => {
-            // finalize_transaction returning Ok(false) means finalisation conditions
-            // aren't met yet (watcher not ready, ownership changed, etc.). Do not
-            // perform cleanup outside the exclusive lock or delete another session's
-            // recovery files. Report pending recovery.
-            Ok(())
+    match finalize_transaction_detailed(session) {
+        Ok(outcome) if outcome.is_committed() => Ok(()),
+        // The block is live; only its watcher is missing. Rolling back here would
+        // destroy a committed session, so report the pending recovery instead.
+        Ok(outcome @ FinalizeOutcome::RecoveryPending { .. }) => {
+            Err(io::Error::other(outcome.describe()))
+        }
+        // Another session owns the block: leave it alone and say so.
+        Ok(outcome @ FinalizeOutcome::Superseded) => Err(io::Error::other(outcome.describe())),
+        Ok(rejected) => {
+            let outcome = rollback_and_restore_watcher(session, launcher)?;
+            Err(io::Error::other(format!(
+                "{}. Rollback: {}.",
+                rejected.describe(),
+                outcome.recovery.describe()
+            )))
         }
         Err(error) => {
             let outcome = rollback_and_restore_watcher(session, launcher)?;

@@ -900,16 +900,20 @@ static DNS_FLUSH_REQUESTS_SKIPPED: std::sync::atomic::AtomicUsize =
 /// Best-effort DNS cache flush so hosts-file changes take effect immediately.
 #[allow(clippy::needless_return)]
 pub fn flush_dns_cache() {
-    // Tests must never touch the real resolver cache. Skip unconditionally when
-    // test-overrides feature is active.
-    #[cfg(feature = "test-overrides")]
+    // Tests must never touch the real resolver cache. This holds for every test
+    // build, not only the feature-enabled one: an ordinary `cargo test` must be
+    // safe by construction.
+    #[cfg(any(test, feature = "test-overrides"))]
     {
-        DNS_FLUSH_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        DNS_FLUSH_REQUESTS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(feature = "test-overrides")]
+        {
+            DNS_FLUSH_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            DNS_FLUSH_REQUESTS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         return;
     }
     // Production: perform the actual DNS flush.
-    #[cfg(not(feature = "test-overrides"))]
+    #[cfg(not(any(test, feature = "test-overrides")))]
     {
         #[cfg(target_os = "linux")]
         {
@@ -931,7 +935,7 @@ pub fn flush_dns_cache() {
 /// Restore exact hosts-file bytes captured by a transaction journal, bypassing
 /// marker parsing. The caller already holds the exclusive lock.
 pub(crate) fn restore_hosts_content(expected_current: &str, content: &str) -> io::Result<()> {
-    #[cfg(feature = "test-overrides")]
+    #[cfg(all(debug_assertions, feature = "test-overrides"))]
     if std::env::var_os("BLOCKER_FAIL_HOSTS_RESTORE").is_some() {
         return Err(io::Error::other("injected hosts-restore failure"));
     }
@@ -947,8 +951,9 @@ pub(crate) fn restore_hosts_content(expected_current: &str, content: &str) -> io
     }
     // Re-read the file content immediately before replacing to avoid a
     // race where an external editor changed the file between our initial read
-    // and the atomic replacement. If BLOCKER_FAIL_HOSTS_READ is set, inject
-    // a failure instead of reading the file.
+    // and the atomic replacement. Test builds may inject a failure instead of
+    // reading; a production build ignores the variable entirely.
+    #[cfg(all(debug_assertions, feature = "test-overrides"))]
     if std::env::var_os("BLOCKER_FAIL_HOSTS_READ").is_some() {
         return Err(io::Error::other("injected hosts-read failure"));
     }
