@@ -45,6 +45,12 @@ const timer = {
   total: 25 * 60,
   deadline: 0,
   sessionId: null,
+  /* The session this focus phase is entitled to stop. Null means the phase did
+     not create a block, so Reset and Skip must leave any block alone. */
+  ownedSessionId: null,
+  /* Operation identity: a reset or skip bumps it, so a reply that arrives after
+     the user cancelled can never start a stale timer. */
+  generation: 0,
 };
 
 const block = {
@@ -244,13 +250,19 @@ async function startTimer() {
   if (blockPending) return;
 
   if (timer.running) {
-    timer.running = false;
-    timer.remaining = Math.max(0, Math.round((timer.deadline - Date.now()) / 1000));
-    renderTimer();
+    pauseTimer();
+    return;
+  }
+
+  // A paused countdown continues where it stopped. It never blocks again, and
+  // it never moves the block: the block keeps its own absolute deadline.
+  if (timer.remaining > 0 && timer.remaining < timer.total) {
+    resumeTimer();
     return;
   }
 
   if (timer.remaining <= 0) timer.remaining = phaseDuration(timer.phase);
+  const generation = ++timer.generation;
 
   // When auto-blocking, confirm the block before starting the countdown so a
   // cancelled or failed elevation never leaves a running timer with no block.
@@ -262,8 +274,28 @@ async function startTimer() {
     // Setting the deadline after the prompt would hand the phase extra time
     // with no block behind it.
     const endsAt = Date.now() + timer.remaining * 1000;
+    // A longer unrelated block owns its own deadline: starting a shorter focus
+    // block would cut it short. Keep the timer, leave the block alone, and say so.
+    if (longerBlockRuns(block.active, block.endsAt, Math.floor(endsAt / 1000))) {
+      toast("A longer block is already running — the focus timer will not shorten it.");
+      timer.ownedSessionId = null;
+      timer.sessionId = block.sessionId || null;
+      timer.deadline = endsAt;
+      timer.running = true;
+      renderTimer();
+      return;
+    }
+    const before = block.sessionId;
     const blocked = await blockFor(timer.remaining, endsAt, "focus");
+    // Reset or Skip may have run while the approval prompt was open: a reply
+    // that is no longer the current request must not start a timer.
+    if (generation !== timer.generation) return;
     if (!blocked) return;
+    // Only a session this request actually created may be stopped by this
+    // phase. A reused or independent block stays with its own owner.
+    timer.ownedSessionId = createdByThisRequest(before, block.sessionId)
+      ? block.sessionId
+      : timer.ownedSessionId;
     timer.deadline = endsAt;
   } else {
     timer.deadline = Date.now() + timer.remaining * 1000;
@@ -277,23 +309,46 @@ async function startTimer() {
    sites offline, so leaving it armed would carry the block into the break that
    follows. This goes through the normal stop path, which honours the passphrase
    and asks for approval; cancelling keeps the phase running as it was. */
+function ownsBlock(active, ownedSessionId, currentSessionId) {
+  return Boolean(active && ownedSessionId && currentSessionId && ownedSessionId === currentSessionId);
+}
+
+/* Overlap policy: a running block that ends later than this phase keeps its
+   deadline, and the phase runs its countdown without a block of its own. */
+function longerBlockRuns(active, blockEndsAtSeconds, phaseEndsAtSeconds) {
+  return Boolean(active) && Number(blockEndsAtSeconds) > Number(phaseEndsAtSeconds);
+}
+
+function createdByThisRequest(previousSessionId, currentSessionId) {
+  return Boolean(currentSessionId) && currentSessionId !== previousSessionId;
+}
+
+/* Abandoning a focus phase abandons the block only when this phase created it.
+   An independent manual or scheduled block stays: the timer has no claim on it.
+   The stop goes through the normal path, so passphrase and approval still
+   apply, and a cancelled stop leaves the phase as it was. */
 async function endFocusBlock() {
-  if (!block.active) return true;
+  if (!ownsBlock(block.active, timer.ownedSessionId, block.sessionId)) return true;
   await stopBlock();
-  return !block.active;
+  return !ownsBlock(block.active, timer.ownedSessionId, block.sessionId);
 }
 
 async function resetTimer() {
+  // Cancel any focus start still waiting for approval before anything else.
+  timer.generation += 1;
   if (timer.phase === "focus" && !(await endFocusBlock())) return;
   timer.running = false;
+  timer.ownedSessionId = null;
   timer.total = phaseDuration(timer.phase);
   timer.remaining = timer.total;
   renderTimer();
 }
 
 async function skipPhase() {
+  timer.generation += 1;
   if (timer.phase === "focus" && !(await endFocusBlock())) return;
   timer.running = false;
+  timer.ownedSessionId = null;
   advance(false);
   renderTimer();
 }
@@ -363,22 +418,24 @@ function completePhase() {
   renderTimer();
 }
 
+/* Pausing stops only the countdown. Policy: the countdown freezes at its
+   remaining time, and the block keeps its own absolute deadline, so resuming
+   can never silently extend a block; the phase can end after the block does,
+   and the tick loop reports that. */
+function remainingAfterPause(deadline, now) {
+  return Math.max(0, Math.ceil((deadline - now) / 1000));
+}
+
 function pauseTimer() {
   if (!timer.running) return;
+  timer.remaining = remainingAfterPause(timer.deadline, Date.now());
   timer.running = false;
   renderTimer();
 }
 
 function resumeTimer() {
   if (timer.running) return;
-  // Resume: if the block session changed while paused, don't restart.
-  if (timer.sessionId && timer.sessionId !== block.sessionId) {
-    timer.running = false;
-    timer.remaining = 0;
-    timer.sessionId = null;
-    renderTimer();
-    return;
-  }
+  timer.deadline = Date.now() + timer.remaining * 1000;
   timer.running = true;
   renderTimer();
 }
@@ -649,11 +706,14 @@ async function stopBlock() {
 
 async function reconcileBlock() {
   try {
+    // One startup recovery only: the backend answers "busy" while its own
+    // launch recovery runs, and "done" once recovery has finished, so this call
+    // never causes a second elevation prompt.
     const outcome = await invoke("reconcile_block");
-    if (outcome === "cleaned") {
-      toast("Cleaned up a block left over from before the restart.");
-    } else if (outcome === "resumed") {
+    if (outcome === "resumed" || outcome === "recovered") {
       toast("Restored the running block's timer and focus page.");
+    } else if (outcome === "cleaned") {
+      toast("Cleaned up a block left over from before the restart.");
     }
   } catch (error) {
     toast(typeof error === "string" ? error : "Could not reconcile the previous block.", true);
