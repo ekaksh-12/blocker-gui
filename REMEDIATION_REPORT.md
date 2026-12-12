@@ -1019,3 +1019,166 @@ GitHub Actions workflows.
 **Recommendation unchanged:** v0.2.5 is not ready to tag. Phases 6–9 remain open,
 and every platform integration above is unverified natively. No commit, tag,
 push or release was made as part of this work.
+
+---
+
+# Eleventh audit — invariant-driven stabilisation
+
+Base commit: `69118c9aec801043710d838b312391460497bd75` plus the working-tree
+changes described below. These changes are **not committed or pushed**.
+
+Statuses use only the allowed words. "Verified" means a command was run on this
+Linux machine against the working tree; nothing here was verified on Windows,
+macOS, under real elevation, or through the installed desktop app.
+
+| Area | Status |
+|---|---|
+| 1. One exhaustive rollback decision; committed sessions cannot be rolled back | FIXED AND VERIFIED |
+| 2. Finalisation outcomes, watcher-ownership proof, kept status errors | FIXED AND VERIFIED (core). CLI and desktop mapping IMPLEMENTED BUT NOT VERIFIED |
+| 3. Finished-rollback marker, per-file cleanup faults, idempotent retry | FIXED AND VERIFIED |
+| 4. One startup recovery with an in-flight guard, no `clear` from a snapshot | FIXED AND VERIFIED (core). Desktop coordinator IMPLEMENTED BUT NOT VERIFIED |
+| 5. Deterministic Windows lifecycle test | PARTIALLY FIXED — rewritten and passing on Linux; Windows not run |
+| 6. Pomodoro ownership, overlap policy, pause/resume, cancellation | PARTIALLY FIXED |
+| 7. Fault-switch gating, test safety, external-edit conflict | PARTIALLY FIXED |
+| 8. Native recovery, installers, privilege boundary | NOT VERIFIED |
+| 9. Dependency checks for both crates | PARTIALLY FIXED |
+
+## 1. Rollback decision (FIXED AND VERIFIED)
+
+`rollback_transaction_for_session_detailed` had two decision blocks. The first
+refused `Committed`, but the second treated `StateCommitted | AwaitingWatcher`
+as committed — the two stages *before* the commit point — so a journal at the
+real commit point fell through to `abort_transaction_locked`.
+
+Now `rollback_permission()` is the only decision, and its `match` over `TxStage`
+has no wildcard, so a new stage is a compile error until it gets a decision.
+`abort_transaction_locked` also refuses a `Committed` journal itself.
+
+Regression evidence: `rollback_decision_refuses_a_committed_session_with_a_retained_journal`
+failed before the change ("a committed session must never be rolled back") and
+passes after it. Five `rollback_decision_*` tests cover the table in the brief.
+
+## 2. Finalisation (core FIXED AND VERIFIED, callers IMPLEMENTED BUT NOT VERIFIED)
+
+`finalize_transaction_detailed` returns `FinalizeOutcome`: `Committed`,
+`AlreadyCommitted`, `RecoveryPending`, `Superseded`, `ExpiredCleared`,
+`Rejected`. The committed branch now:
+
+* refuses to touch another authoritative session;
+* lifts an expired session through the ordinary restoration path (hosts first);
+* proves a live watcher from the readiness record, not from the session id;
+* keeps a status-publication error and its journal, and reports it as an error;
+* keeps cleanup problems as warnings instead of erasing them.
+
+`start_and_confirm_watcher` no longer reports `Ok(false)` as success. The CLI
+`resume` branch and the desktop `commit_session`/`helper_resume` map every
+outcome; neither rolls back a `RecoveryPending` or `Superseded` result.
+
+Seven `finalize_outcome_*` tests pass. The CLI and desktop mappings were
+compiled and reviewed, not executed under elevation.
+
+## 3. Rollback cleanup durability (FIXED AND VERIFIED)
+
+New terminal stage `TxStage::RolledBack` is written after the previous state is
+restored and verified, before any file is deleted. A failed cleanup therefore
+leaves a journal that means "this rollback is finished": startup, a retried
+rollback and finalisation all finish the cleanup instead of replaying the abort.
+Fault switches: `BLOCKER_FAIL_REMOVE_JOURNAL`, `BLOCKER_FAIL_REMOVE_HOSTS_BACKUP`,
+`BLOCKER_FAIL_REMOVE_DOMAINS_BACKUP`, `BLOCKER_FAIL_PENDING_MARKER`,
+`BLOCKER_FAIL_STATUS_PUBLISH` (all test-build only, after item 7).
+
+A restored session's failed status publication now appears in the outcome
+warnings as well as the recovery record.
+
+## 4. Startup recovery (core FIXED AND VERIFIED, desktop IMPLEMENTED BUT NOT VERIFIED)
+
+Core: `reconcile_startup` handles every stage, including `RolledBack`, and
+decides from the private state. Tests cover every stage, a legacy block with no
+`status.json`, a retained journal with no hosts markers, and a manual block
+racing startup.
+
+Desktop: the setup hook and the UI now call one `reconcile_once()`, guarded by an
+in-flight flag and a done flag, so the second caller gets `busy`/`done` instead of
+a second elevation prompt. The unsafe `Pending::Expired → elevate clear 0` path is
+gone; recovery always runs the privileged `resume`.
+
+## 5. Windows lifecycle test (PARTIALLY FIXED)
+
+`watcher_a_survives_watcher_b_startup_failure` gave session A a 2-second deadline
+and slept 500 ms. On a slower runner A expired during the rollback, so "session
+A's block must be restored" could not hold. The test is now split:
+
+* scenario A — A runs for 600 s, readiness is awaited by polling the real record,
+  and a `Drop` guard always stops and joins the watcher thread;
+* scenario B — A expires on purpose (1 s) and the rollback must drop its entries,
+  preserve the rest of the file, and remove metadata only afterwards.
+
+Both pass on Linux. The Windows CI failure was never read directly: GitHub
+returns 403 for job logs without credentials, so the cause above is inferred from
+the step timings and code, not confirmed from the log.
+
+## 6. Pomodoro (PARTIALLY FIXED)
+
+* The timer now records `ownedSessionId`; Reset and Skip stop a block only when
+  the phase created it and it is still the displayed session.
+* Pause/resume are the real controls: the countdown freezes at its remaining
+  time, the block deadline is untouched, and the main button uses
+  `pauseTimer`/`resumeTimer`.
+* A generation counter is bumped by Reset and Skip, so a reply that arrives after
+  the approval prompt was cancelled cannot start a stale timer.
+* Overlap policy: a running block that ends later than the phase is never
+  shortened; the phase runs its countdown without a block and says so.
+
+Two behavioural tests load the real `app.js` with a mock Tauri bridge and drive
+`endFocusBlock`: a manual block stays installed when Reset runs, and a block that
+replaced the owned session is never stopped. The remaining helpers
+(`ownsBlock`, `createdByThisRequest`, `remainingAfterPause`, `longerBlockRuns`)
+are unit tested. The brief's longer list (passphrase cancellation, delayed
+approval, sleep/wake, stale status) is NOT covered.
+
+## 7. Test safety (PARTIALLY FIXED)
+
+* `BLOCKER_FAIL_HOSTS_READ` had no compilation guard; it now requires
+  `debug_assertions` + `test-overrides` like every other switch.
+* `BLOCKER_FAIL_HOSTS_RESTORE` was guarded by the feature only; same fix.
+* `flush_dns_cache` is a no-op in every test build (`cfg(test)` or the feature),
+  so an ordinary `cargo test` cannot touch the real resolver cache. Verified by
+  running `cargo test --locked` without the feature.
+* 7.5 is now covered: `an_external_hosts_edit_during_rollback_survives_and_is_reported`
+  edits the hosts file after the transaction was prepared and proves the edit
+  survives, the previous session is restored around it, and the conflict is
+  reported in the outcome warnings.
+* Still open: macOS process-instance identity (7.3) and Windows ACL, trusted
+  directory and reparse-point work (7.4).
+
+## 8. Native verification (NOT VERIFIED)
+
+No boot recovery, installer, Task Scheduler, LaunchDaemon, systemd unit,
+privilege boundary or upgrade path was exercised. Configuration files were
+not treated as proof.
+
+## 9. CI (PARTIALLY FIXED)
+
+`ci.yml` now has `permissions: contents: read`, job timeouts, and scans the
+desktop crate with `cargo audit` and `cargo deny check advisories`. The desktop
+licence policy is not applied to the desktop tree, because `cargo-deny` is not
+installed here and an unverified policy change could fail the run.
+
+## Verification run (Linux, working tree, commit 69118c9 + changes)
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | exit 0 |
+| `cargo check --locked --all-targets --features test-overrides` | exit 0 |
+| `cargo clippy --locked --all-targets --features test-overrides -- -D warnings` | exit 0 |
+| `cargo test --locked --features test-overrides` | 121 passed, 0 failed |
+| `cargo clippy --locked --all-targets -- -D warnings` | exit 0 |
+| `cargo test --locked` (no feature) | 37 passed, 0 failed |
+| `cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml` | exit 0 |
+| `cargo clippy --locked --manifest-path desktop/src-tauri/Cargo.toml -- -D warnings` | exit 0 |
+| `node --check desktop/ui/app.js` | exit 0 |
+| `node --test desktop/ui/` | 20 passed, 0 failed |
+| `bash -n PKGBUILD` | exit 0 |
+
+Remaining limitations: Windows/macOS runs, real elevation, the installed desktop
+app, and native recovery paths are unverified here.

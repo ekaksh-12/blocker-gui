@@ -5,10 +5,15 @@ on:
     branches: [main]
   pull_request:
 
+# CI only reads the repository. Nothing here may write to it.
+permissions:
+  contents: read
+
 jobs:
   quality:
     name: Format, lints and versions
     runs-on: ubuntu-22.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -27,6 +32,14 @@ jobs:
         run: cargo install cargo-audit --locked 2>&1
       - name: cargo-audit
         run: cargo audit 2>&1
+      # The desktop crate has its own manifest and lockfile, so the root scan
+      # does not cover it.
+      - name: cargo-audit (desktop crate)
+        working-directory: desktop/src-tauri
+        run: cargo audit 2>&1
+      - name: cargo-deny advisories (desktop crate)
+        working-directory: desktop/src-tauri
+        run: cargo deny check advisories 2>&1
       - name: Frontend syntax
         run: node --check desktop/ui/app.js
       - name: Frontend behaviour tests
@@ -51,6 +64,7 @@ jobs:
 
   core:
     name: Core (${{ matrix.os }})
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -67,6 +81,7 @@ jobs:
 
   desktop:
     name: Desktop shell (${{ matrix.os }})
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
