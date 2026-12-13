@@ -2,6 +2,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
@@ -879,40 +880,91 @@ fn run_trusted(name: &str, args: &[&str]) {
     }
 }
 
-/// How many DNS flushes were requested and how many were skipped because the
-/// process is a test run. Exposed so the lifecycle suite can prove that a block
-/// never shells out to the resolver under test while still asking for the flush
-/// that production performs.
+/// Function pointer type for a custom DNS flush implementation.
+/// When null, the default trusted-command flush is used.
+type DnsFlushFn = fn();
+static DNS_FLUSH_OVERRIDE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+static DNS_FLUSH_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+static DNS_FLUSH_REQUESTS_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+static DNS_FLUSH_OVERRIDE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// How many DNS flushes were requested, skipped, and overridden.
+/// Exposed so the lifecycle suite can prove that a block never shells out
+/// to the resolver under test while still asking for the flush that
+/// production performs.
 #[cfg(feature = "test-overrides")]
-pub fn dns_flush_counters_for_tests() -> (usize, usize) {
+pub fn dns_flush_counters_for_tests() -> (usize, usize, usize) {
     (
-        DNS_FLUSH_REQUESTS.load(std::sync::atomic::Ordering::SeqCst),
-        DNS_FLUSH_REQUESTS_SKIPPED.load(std::sync::atomic::Ordering::SeqCst),
+        DNS_FLUSH_REQUESTS.load(Ordering::SeqCst),
+        DNS_FLUSH_REQUESTS_SKIPPED.load(Ordering::SeqCst),
+        DNS_FLUSH_OVERRIDE_COUNT.load(Ordering::SeqCst),
     )
 }
 
+/// Install a custom DNS flush function for testing.
+/// The function must be a `fn()` with `'static` lifetime.
+/// Returns the previous override, if any.
+///
+/// # Safety
+/// The caller must ensure the function pointer remains valid for the
+/// lifetime of the override. The override is process-wide.
 #[cfg(feature = "test-overrides")]
-static DNS_FLUSH_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub unsafe fn set_dns_flush_override(flush_fn: DnsFlushFn) -> Option<DnsFlushFn> {
+    let new_ptr = flush_fn as *const () as *mut ();
+    let old_ptr = DNS_FLUSH_OVERRIDE.swap(new_ptr, Ordering::SeqCst);
+    DNS_FLUSH_OVERRIDE_COUNT.fetch_add(1, Ordering::SeqCst);
+    if old_ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute::<*mut (), DnsFlushFn>(old_ptr) })
+    }
+}
+
+/// Clear any DNS flush override, restoring the default trusted-command flush.
+/// Returns the previous override, if any.
+///
+/// # Safety
+/// This function modifies a global static. It is safe to call only when no
+/// other thread is concurrently installing or using a DNS flush override.
+/// The caller must ensure the returned function pointer (if any) remains
+/// valid for its lifetime.
 #[cfg(feature = "test-overrides")]
-static DNS_FLUSH_REQUESTS_SKIPPED: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+pub unsafe fn clear_dns_flush_override() -> Option<DnsFlushFn> {
+    let old_ptr = DNS_FLUSH_OVERRIDE.swap(std::ptr::null_mut(), Ordering::SeqCst);
+    if old_ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute::<*mut (), DnsFlushFn>(old_ptr) })
+    }
+}
 
 /// Best-effort DNS cache flush so hosts-file changes take effect immediately.
+///
+/// If a test (or integration harness) calls `set_dns_flush_override` with a
+/// custom function, that function is used instead of the default
+/// trusted-command flush. The override is process-wide and not thread-local;
+/// tests must not run in parallel with different overrides.
 #[allow(clippy::needless_return)]
 pub fn flush_dns_cache() {
-    // Tests must never touch the real resolver cache. This holds for every test
-    // build, not only the feature-enabled one: an ordinary `cargo test` must be
-    // safe by construction.
+    DNS_FLUSH_REQUESTS.fetch_add(1, Ordering::SeqCst);
+
+    // If an override is installed, call it and return.
+    let override_ptr = DNS_FLUSH_OVERRIDE.load(Ordering::SeqCst);
+    if !override_ptr.is_null() {
+        let flush_fn: DnsFlushFn = unsafe { std::mem::transmute(override_ptr) };
+        flush_fn();
+        return;
+    }
+
+    // Default: production trusted-command flush.
     #[cfg(any(test, feature = "test-overrides"))]
     {
         #[cfg(feature = "test-overrides")]
-        {
-            DNS_FLUSH_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            DNS_FLUSH_REQUESTS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
+        DNS_FLUSH_REQUESTS_SKIPPED.fetch_add(1, Ordering::SeqCst);
         return;
     }
-    // Production: perform the actual DNS flush.
+
     #[cfg(not(any(test, feature = "test-overrides")))]
     {
         #[cfg(target_os = "linux")]

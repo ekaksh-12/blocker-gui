@@ -27,15 +27,15 @@ pub use blocker::{arm_block, mark_watcher_ready_for_tests};
 // Test support that must never be reachable from a production build.
 #[cfg(all(debug_assertions, feature = "test-overrides"))]
 pub use blocker::load_journal_for_tests;
-#[cfg(feature = "test-overrides")]
-pub use hosts::dns_flush_counters_for_tests;
 pub use hosts::{
-    Mode, RepairOptions, add_domain, apply, canonicalize_domains, clean_block, hosts_fingerprint,
-    is_blocked, latest_repair_backup, list_domains, load_domains, normalize_domain,
-    normalize_idn_domain, preview_repair, preview_repair_with_fingerprint, remove_domain,
-    render_blacklist_with_base, render_whitelist_with_base, repair_block,
+    Mode, RepairOptions, add_domain, apply, canonicalize_domains, clean_block, flush_dns_cache,
+    hosts_fingerprint, is_blocked, latest_repair_backup, list_domains, load_domains,
+    normalize_domain, normalize_idn_domain, preview_repair, preview_repair_with_fingerprint,
+    remove_domain, render_blacklist_with_base, render_whitelist_with_base, repair_block,
     repair_block_if_unchanged, restore_repair_backup, save_domains, strip_block,
     strip_managed_section, validate_domain,
 };
+#[cfg(feature = "test-overrides")]
+pub use hosts::{clear_dns_flush_override, dns_flush_counters_for_tests, set_dns_flush_override};
 pub use lock::ExclusiveLock;
 pub use watcher::{ProcessWatcherLauncher, READY_TIMEOUT, RecoveryOutcome, WatcherLauncher};

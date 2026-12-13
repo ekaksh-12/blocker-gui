@@ -2130,12 +2130,13 @@ fn a_world_writable_lock_file_is_tightened_before_use() {
 #[test]
 fn dns_flushes_are_requested_and_skipped_under_test() {
     let sandbox = Sandbox::new("dns-flush");
-    let (requests_before, skips_before) = blocker::dns_flush_counters_for_tests();
+    let (requests_before, skips_before, _overrides_before) =
+        blocker::dns_flush_counters_for_tests();
 
     apply(Mode::Blacklist, &domains(&["youtube.com"])).expect("apply");
     clean_block().expect("clean");
 
-    let (requests, skips) = blocker::dns_flush_counters_for_tests();
+    let (requests, skips, _overrides) = blocker::dns_flush_counters_for_tests();
     assert!(
         requests >= requests_before + 2,
         "applying and cleaning each ask for a flush"
@@ -2146,6 +2147,52 @@ fn dns_flushes_are_requested_and_skipped_under_test() {
         "under test every request is skipped, never executed"
     );
     assert_eq!(sandbox.read().trim_end(), ORIGINAL.trim_end());
+}
+
+/// DNS flush override can be installed and called in place of the default.
+#[test]
+fn dns_flush_override_is_called() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+    fn custom_flush() {
+        CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    let (req_before, skip_before, ov_before) = blocker::dns_flush_counters_for_tests();
+    assert_eq!(ov_before, 0, "no override installed yet");
+
+    // Install the custom override.
+    let previous = unsafe { blocker::set_dns_flush_override(custom_flush) };
+    assert!(previous.is_none(), "no previous override");
+
+    // Call flush_dns_cache - it should call our custom function.
+    blocker::flush_dns_cache();
+    assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
+
+    // Call again.
+    blocker::flush_dns_cache();
+    assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 2);
+
+    // Check counters: requests incremented, skips unchanged, overrides incremented.
+    let (req_after, skip_after, ov_after) = blocker::dns_flush_counters_for_tests();
+    assert_eq!(req_after - req_before, 2, "two flush requests");
+    assert_eq!(
+        skip_after - skip_before,
+        0,
+        "no skips because override was active"
+    );
+    assert_eq!(ov_after - ov_before, 1, "one override installation");
+
+    // Clear the override.
+    let cleared = unsafe { blocker::clear_dns_flush_override() };
+    assert!(cleared.is_some(), "override was cleared");
+
+    // Now flush_dns_cache should use the default (skip in test mode).
+    blocker::flush_dns_cache();
+    let (req_after2, skip_after2, ov_after2) = blocker::dns_flush_counters_for_tests();
+    assert_eq!(req_after2 - req_after, 1, "one more request");
+    assert_eq!(skip_after2 - skip_after, 1, "one more skip");
+    assert_eq!(ov_after2 - ov_after, 0, "no new override installation");
 }
 
 /// 8.3 (matrix 34): parallel domain edits are serialised by the exclusive lock,
