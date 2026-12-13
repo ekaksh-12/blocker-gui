@@ -628,7 +628,7 @@ Added tests for the user journeys that the lifecycle suite did not reach:
 | `Reset stops the block the focus phase created` | Cancellation: Reset clears exactly the owned session, then returns to idle |
 | `stopping during a scheduled window cancels that window` | Dismissal: Stop records the window as cancelled and the next schedule tick does not restart it |
 | `cancelling_before_the_watcher_confirms_leaves_nothing_to_recover` | Rust: cancel during authorisation restores the hosts file, removes the session and journal, and does not block the next start |
-| `simultaneous_replacements_leave_one_consistent_session` | Rust: two replacements released together leave one session, one block and one saved list |
+| `simultaneous_replacements_leave_one_consistent_session` | Rust: two replacements released together leave one session, one block and one saved list; a request that loses the race may be refused |
 | `a scheduled window that expires during authorisation starts nothing` | Frontend: the window ends while the prompt is open, so the refusal is shown, no timer starts and the window is not recorded as applied |
 | `a_window_deadline_that_expires_while_the_lock_is_held_is_refused` | Rust: the deadline is re-checked after the lock is taken; an expired window arms nothing and leaves the hosts file untouched |
 | `apply_rejects_*` / `clear_rejects_*` (7 tests) | Malformed elevated-helper arguments: wrong argument counts, bad length, empty domain-list path, unknown mode, bad deadline and bad keystroke count are refused before any state is read or written |
