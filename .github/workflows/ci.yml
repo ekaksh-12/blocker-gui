@@ -78,6 +78,15 @@ jobs:
         run: cargo check --locked --all-targets --features test-overrides
       - name: Test
         run: cargo test --locked --features test-overrides
+      # Job logs need repository admin rights, so a failure also reports the
+      # failing test lines as annotations that anyone can read.
+      - name: Report failing tests
+        if: failure() && runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo test --locked --features test-overrides --no-fail-fast 2>&1 \
+            | grep -E '^test .* FAILED|^---- .* stdout ----|panicked at|^test result: FAILED' \
+            | head -40 | while IFS= read -r line; do echo "::error::$line"; done
 
   desktop:
     name: Desktop shell (${{ matrix.os }})
