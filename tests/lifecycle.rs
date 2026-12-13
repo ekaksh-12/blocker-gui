@@ -150,6 +150,23 @@ fn domains(list: &[&str]) -> Vec<String> {
     list.iter().map(|value| value.to_string()).collect()
 }
 
+/// Wait until the running session's deadline has passed.
+///
+/// Deadlines are whole seconds, so a block armed for `n` seconds has between
+/// `n - 1` and `n` seconds left, and a short block can even expire while it is
+/// being committed. Polling avoids the fixed-sleep race; a CI runner that is
+/// slower than the block length used to fail while arming.
+fn wait_for_expiry() {
+    let limit = Instant::now() + Duration::from_secs(15);
+    while let Some(snapshot) = session_snapshot() {
+        if snapshot.remaining == 0 {
+            return;
+        }
+        assert!(Instant::now() < limit, "the session did not expire");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn block_writes_section_and_restores_the_original_file() {
     let sandbox = Sandbox::new("restore");
@@ -502,7 +519,8 @@ fn legacy_state_files_are_migrated_idempotently() {
 #[test]
 fn watcher_restores_the_hosts_file_when_the_deadline_passes() {
     let sandbox = Sandbox::new("watcher");
-    let session = arm_block(1, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm");
+    // Long enough that arming cannot outlast the deadline on a slow runner.
+    let session = arm_block(3, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm");
     assert!(is_blocked());
 
     // The controlled watcher never binds port 80: automated runs must not touch
@@ -541,7 +559,7 @@ fn watcher_restores_the_hosts_file_when_the_deadline_passes() {
 #[test]
 fn a_stale_watcher_leaves_a_newer_session_alone() {
     let sandbox = Sandbox::new("stale-watcher");
-    let old = arm_block(1, &domains(&["youtube.com"]), Mode::Blacklist).expect("first arm");
+    let old = arm_block(3, &domains(&["youtube.com"]), Mode::Blacklist).expect("first arm");
     arm_block(3600, &domains(&["reddit.com"]), Mode::Blacklist).expect("second arm");
 
     wait_unlock_controlled(
@@ -1225,8 +1243,8 @@ fn watcher_a_survives_watcher_b_startup_failure() {
 #[test]
 fn previous_session_expiry_during_rollback_clears_it_safely() {
     let sandbox = Sandbox::new("expiry-during-rollback");
-    let _session_a = arm_block(1, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm A");
-    std::thread::sleep(Duration::from_millis(1200));
+    let _session_a = arm_block(3, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm A");
+    wait_for_expiry();
 
     unsafe {
         std::env::set_var("BLOCKER_FAIL_SESSION_COMMIT", "1");
@@ -1808,8 +1826,8 @@ fn a_newer_session_is_never_overwritten_by_a_pending_recovery() {
 #[test]
 fn hosts_restore_failure_during_expired_cleanup_keeps_recovery_material() {
     let sandbox = Sandbox::new("expired-hosts-restore-failure");
-    let _session_a = arm_block(1, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm A");
-    std::thread::sleep(Duration::from_millis(1200));
+    let _session_a = arm_block(3, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm A");
+    wait_for_expiry();
     let session_b = replacement_without_watcher();
 
     // SAFETY: every test in this binary holds GUARD.
@@ -1844,8 +1862,8 @@ fn hosts_restore_failure_during_expired_cleanup_keeps_recovery_material() {
 #[test]
 fn hosts_read_failure_during_expired_cleanup_keeps_recovery_material() {
     let sandbox = Sandbox::new("expired-hosts-read-failure");
-    let _session_a = arm_block(1, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm A");
-    std::thread::sleep(Duration::from_millis(1200));
+    let _session_a = arm_block(3, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm A");
+    wait_for_expiry();
     let session_b = replacement_without_watcher();
 
     // SAFETY: every test in this binary holds GUARD.
@@ -1906,8 +1924,8 @@ fn malformed_markers_during_rollback_are_a_conflict_not_a_lossy_repair() {
 #[test]
 fn expired_cleanup_is_repeatable_after_a_status_removal_failure() {
     let sandbox = Sandbox::new("expired-status-removal-failure");
-    let _session_a = arm_block(1, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm A");
-    std::thread::sleep(Duration::from_millis(1200));
+    let _session_a = arm_block(3, &domains(&["youtube.com"]), Mode::Blacklist).expect("arm A");
+    wait_for_expiry();
     let session_b = replacement_without_watcher();
 
     // SAFETY: every test in this binary holds GUARD.

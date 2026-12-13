@@ -639,6 +639,11 @@ test builds a window around the current minute; the expiry test uses a movable
 clock so time passes while the request is pending. The Rust tests use the
 sandboxed hosts file and state directory.
 
+A block deadline is a whole second, so a one-second block can expire while it is
+still being committed. Tests that need an expired session now arm a three-second
+block and poll for the deadline, instead of sleeping a fixed time; a slow CI
+runner used to fail while arming.
+
 Results (Linux x86_64): `node --test desktop/ui/app.test.js` 27 passed, 0
 failed; `cargo test --locked --features test-overrides --test lifecycle` 87
 passed, 0 failed; `cargo test` in `desktop/src-tauri` 7 passed, 0 failed;
