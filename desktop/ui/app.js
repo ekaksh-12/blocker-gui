@@ -247,6 +247,9 @@ function renderDots() {
 }
 
 async function startTimer() {
+  // A block request is already in flight. Returning here (before the
+  // generation counter moves) keeps the first click's reply usable, and stops
+  // a double click from cancelling the timer it just asked for.
   if (blockPending) return;
 
   if (timer.running) {

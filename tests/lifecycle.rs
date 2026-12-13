@@ -614,6 +614,36 @@ fn absolute_deadline_is_authoritative_even_when_seconds_differ() {
     );
 }
 
+#[test]
+fn a_window_deadline_that_expires_while_the_lock_is_held_is_refused() {
+    // A schedule window was valid when the request was made, but the user is
+    // still answering the elevation prompt when the window ends. The privileged
+    // writer must re-check the deadline after it takes the lock.
+    let sandbox = Sandbox::new("expired-while-pending");
+    let deadline = blocker::now_secs() + 1;
+    let domains = domains(&["youtube.com"]);
+
+    // Stand in for another process holding the privileged lock during the
+    // prompt. The pending request waits for it like the real helper does.
+    let guard = ExclusiveLock::acquire(Duration::from_secs(5)).expect("hold the lock");
+    let handle = std::thread::spawn(move || {
+        arm_block_with_deadline(60, Some(deadline), &domains, Mode::Blacklist)
+    });
+
+    std::thread::sleep(Duration::from_secs(2));
+    drop(guard);
+    let result = handle.join().expect("join the pending request");
+
+    let error = result.expect_err("an expired window must not arm a block");
+    assert!(
+        error.to_string().contains("already in the past"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(sandbox.read(), ORIGINAL, "the hosts file is untouched");
+    assert!(!is_blocked(), "nothing is blocked");
+    assert!(session_snapshot().is_none(), "no session was recorded");
+}
+
 // ---------------------------------------------------------------------------
 // Phase 1: the privilege boundary between the privileged writer and the
 // unprivileged desktop reader.
@@ -2806,5 +2836,96 @@ fn an_external_hosts_edit_during_rollback_survives_and_is_reported() {
             .any(|warning| warning.contains("edited outside Blocker")),
         "the conflict is reported: {:?}",
         outcome.warnings
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6.5: wider user flows that were not exercised by the lifecycle suite —
+// a cancelled start (before its watcher confirms) and two simultaneous
+// replacement requests.
+// ---------------------------------------------------------------------------
+
+/// The user cancels while the block is still waiting for its watcher. No block,
+/// no session and no recovery material may be left, and the next start must not
+/// be refused by a leftover journal.
+#[test]
+fn cancelling_before_the_watcher_confirms_leaves_nothing_to_recover() {
+    let sandbox = Sandbox::new("cancel-before-ready");
+    let session = arm_block_with_deadline(1800, None, &domains(&["youtube.com"]), Mode::Blacklist)
+        .expect("transaction");
+    assert!(sandbox.read().contains("youtube.com"));
+    assert!(
+        sandbox.state.join("transaction.json").exists(),
+        "the block is still awaiting its watcher"
+    );
+
+    assert!(
+        rollback_transaction_for_session(&session).expect("cancel"),
+        "the prepared transaction is rolled back"
+    );
+
+    assert_eq!(sandbox.read(), ORIGINAL, "the hosts file is restored");
+    assert_eq!(current_session_id(), None, "no session is left behind");
+    assert!(!sandbox.state.join("session.json").exists());
+    assert!(
+        !sandbox.state.join("transaction.json").exists(),
+        "no journal is left to recover"
+    );
+    assert_eq!(blocker::pending_block(), blocker::Pending::None);
+    assert!(!session_view().recovery_required);
+
+    // A new start must not be refused because of material from the cancelled one.
+    arm_block(60, &domains(&["reddit.com"]), Mode::Blacklist).expect("next block");
+    assert!(sandbox.read().contains("reddit.com"));
+    assert!(!sandbox.read().contains("youtube.com"));
+}
+
+/// Two replacement requests that start at the same instant are serialised by the
+/// privileged lock. Whichever runs second wins, and the hosts file, the
+/// authoritative session and the published status all describe that one session.
+#[test]
+fn simultaneous_replacements_leave_one_consistent_session() {
+    let sandbox = Sandbox::new("simultaneous-replacements");
+    arm_block(3600, &domains(&["example.com"]), Mode::Blacklist).expect("initial block");
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let handles: Vec<_> = ["youtube.com", "reddit.com"]
+        .iter()
+        .map(|domain| {
+            let barrier = barrier.clone();
+            let domain = domain.to_string();
+            std::thread::spawn(move || {
+                barrier.wait();
+                arm_block(1800, &domains(&[domain.as_str()]), Mode::Blacklist)
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle.join().expect("join replacement").expect("arm");
+    }
+
+    let session = current_session_id().expect("exactly one session is authoritative");
+    let snapshot = session_snapshot().expect("snapshot");
+    assert_eq!(snapshot.session_id, session);
+    assert_eq!(session_view().session_id, session);
+
+    let content = sandbox.read();
+    assert!(
+        !(content.contains("youtube.com") && content.contains("reddit.com")),
+        "one request must not leave part of the other request's block behind: {content}"
+    );
+    assert!(
+        content.contains("youtube.com") || content.contains("reddit.com"),
+        "the winning block must actually be installed"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.domains_file()).expect("read domains"),
+        snapshot.domains.join("\n"),
+        "the saved list belongs to the winning session"
+    );
+    assert!(
+        !sandbox.state.join("transaction.json").exists(),
+        "neither request leaves an open transaction"
     );
 }

@@ -1174,3 +1174,98 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("error while running Blocker");
 }
+
+// ---------------------------------------------------------------------------
+// The elevated helper parses raw command-line arguments, so a malformed request
+// must be refused before any state is read or written.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    /// A readable domain list for the checks that run after the list is read.
+    /// Each test uses its own file so they can run in parallel.
+    fn domain_list(name: &str) -> String {
+        let path = std::env::temp_dir().join(format!(
+            "blocker-helper-args-{}-{name}.txt",
+            std::process::id()
+        ));
+        fs::write(&path, "youtube.com\n").expect("write the domain list");
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn apply_rejects_wrong_argument_counts() {
+        for values in [
+            args(&[]),
+            args(&["60", "domains.txt"]),
+            args(&["60", "domains.txt", "blacklist", "0", "extra"]),
+        ] {
+            let error = helper_apply(&values).expect_err("wrong count must fail");
+            assert!(
+                error.contains("wrong number of arguments"),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_rejects_a_malformed_length() {
+        let error = helper_apply(&args(&["abc", "domains.txt", "blacklist"]))
+            .expect_err("a non-numeric length must fail");
+        assert!(error.contains("Malformed block length"), "{error}");
+
+        let error = helper_apply(&args(&["0", "domains.txt", "blacklist"]))
+            .expect_err("a zero length must fail");
+        assert!(error.contains("Missing block length"), "{error}");
+    }
+
+    #[test]
+    fn apply_rejects_a_missing_domain_list_path() {
+        let error = helper_apply(&args(&["60", "", "blacklist"]))
+            .expect_err("an empty path must fail");
+        assert!(error.contains("Missing domain list"), "{error}");
+    }
+
+    #[test]
+    fn apply_rejects_an_unknown_mode() {
+        let list = domain_list("mode");
+        let error = helper_apply(&args(&["60", list.as_str(), "blocklist"]))
+            .expect_err("an unknown mode must fail");
+        let _ = fs::remove_file(&list);
+        assert!(error.contains("Unknown block mode 'blocklist'"), "{error}");
+    }
+
+    #[test]
+    fn apply_rejects_a_malformed_deadline() {
+        let list = domain_list("deadline");
+        let error = helper_apply(&args(&["60", list.as_str(), "blacklist", "soon"]))
+            .expect_err("a non-numeric deadline must fail");
+        assert!(error.contains("Malformed absolute deadline"), "{error}");
+
+        let error = helper_apply(&args(&["60", list.as_str(), "blacklist", "0"]))
+            .expect_err("a zero deadline must fail");
+        let _ = fs::remove_file(&list);
+        assert!(error.contains("Malformed absolute deadline"), "{error}");
+    }
+
+    #[test]
+    fn clear_rejects_wrong_argument_counts() {
+        for values in [args(&[]), args(&["0", "session", "extra"])] {
+            let error = helper_clear(&values).expect_err("wrong count must fail");
+            assert!(
+                error.contains("wrong number of arguments"),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn clear_rejects_a_malformed_keystroke_count() {
+        let error = helper_clear(&args(&["ten"])).expect_err("a non-numeric count must fail");
+        assert!(error.contains("Malformed keystroke count"), "{error}");
+    }
+}

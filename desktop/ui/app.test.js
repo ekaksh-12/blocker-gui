@@ -35,15 +35,19 @@ function loadApp() {
   vm.runInContext(code, context, { filename: "app.js" });
   // `const` bindings are not properties of a vm context, so expose the live
   // state objects to the test explicitly.
-  vm.runInContext("globalThis.__state = { block, timer };", context);
+  vm.runInContext("globalThis.__state = { block, timer, state };", context);
   return context;
 }
 // A second loader with a mock Tauri bridge, so behaviour that calls `invoke`
 // can be exercised without the real app.
-function loadAppWith(invokeImpl) {
+function loadAppWith(invokeImpl, { ClockDate } = {}) {
   const code = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
   const element = {
     appendChild() {},
+    append() {},
+    addEventListener() {},
+    setAttribute() {},
+    innerHTML: "",
     remove() {},
     style: {},
     dataset: {},
@@ -67,18 +71,40 @@ function loadAppWith(invokeImpl) {
         return { ...element, remove() {} };
       },
     },
-    setTimeout,
-    clearTimeout,
+    // Toasts and debounced saves hold timers. The tests assert the state and
+    // the invoke calls, not the timers, so keep them from delaying the run.
+    setTimeout: () => 0,
+    clearTimeout() {},
     setInterval,
     clearInterval,
     crypto: { randomUUID: () => "test-id" },
+    ...(ClockDate ? { Date: ClockDate } : {}),
     console,
   });
   vm.runInContext(code, context, { filename: "app.js" });
   // `const` bindings are not properties of a vm context, so expose the live
   // state objects to the test explicitly.
-  vm.runInContext("globalThis.__state = { block, timer };", context);
+  vm.runInContext(
+    "globalThis.__state = { block, timer, state, appliedWindows, stoppedWindows, scheduleRetryAt };",
+    context,
+  );
   return context;
+}
+
+// A Date replacement with a movable "now", so a test can advance the wall clock
+// while an elevation request is still pending.
+function movableClock(startMs) {
+  const clock = { ms: startMs };
+  class ClockDate extends Date {
+    constructor(...args) {
+      if (args.length === 0) super(clock.ms);
+      else super(...args);
+    }
+    static now() {
+      return clock.ms;
+    }
+  }
+  return { clock, ClockDate };
 }
 
 const app = loadApp();
@@ -307,4 +333,253 @@ test("a stop request never reaches a block that replaced the owned one", async (
   assert.equal(ended, true);
   assert.equal(calls.length, 0);
   assert.equal(block.active, true, "the replacement is untouched");
+});
+
+// ---------------------------------------------------------------------------
+// Wider user flows (brief phase 6.5): a whole focus phase, a double click, a
+// reset during the elevation prompt, and a cancelled schedule window.
+// ---------------------------------------------------------------------------
+
+/// A mock bridge that behaves like the real backend for one focus session:
+/// applying a block makes it active under a known session id, and clearing it
+/// makes it idle again. `hold` delays the elevated apply.
+function focusHarness({ hold, ClockDate, clockNow } = {}) {
+  const calls = [];
+  let active = false;
+  let sessionId = null;
+  let endsAt = 0;
+  const invoke = async (name, payload) => {
+    calls.push({ name, payload });
+    if (name === "apply_block") {
+      if (hold) await hold;
+      // The real helper re-checks the absolute deadline under its lock, so a
+      // window that ended during the prompt is refused, not started.
+      if (
+        clockNow &&
+        payload.deadlineUnixSeconds &&
+        payload.deadlineUnixSeconds <= Math.floor(clockNow() / 1000)
+      ) {
+        throw "Absolute deadline is already in the past.";
+      }
+      active = true;
+      sessionId = "session-a";
+      endsAt = payload.deadlineUnixSeconds || 0;
+      return null;
+    }
+    if (name === "block_status") {
+      return {
+        active,
+        remaining: active ? 1500 : 0,
+        elevatedReady: true,
+        stale: false,
+        mode: "blacklist",
+        sites: active ? ["youtube.com"] : [],
+        endsAt,
+        recoveryError: null,
+        state: active ? "active" : "idle",
+        pending: false,
+        watcherReady: active,
+        recoveryRequired: false,
+        statusError: null,
+        sessionId,
+        focusPageError: null,
+      };
+    }
+    if (name === "clear_block") {
+      active = false;
+      sessionId = null;
+      endsAt = 0;
+      return null;
+    }
+    if (name === "passphrase_required") return false;
+    return null;
+  };
+  const ui = loadAppWith(invoke, { ClockDate });
+  const { block, timer, state, appliedWindows } = ui.__state;
+  state.sites = ["youtube.com"];
+  state.settings.autoBlock = true;
+  return {
+    ui,
+    calls,
+    block,
+    timer,
+    state,
+    appliedWindows,
+    applied: () => calls.filter((call) => call.name === "apply_block"),
+    cleared: () => calls.filter((call) => call.name === "clear_block"),
+  };
+}
+
+test("a focus start blocks once and owns the session it created", async () => {
+  const h = focusHarness();
+  await h.ui.startTimer();
+
+  const applied = h.applied();
+  assert.equal(applied.length, 1, "exactly one block request");
+  assert.equal(applied[0].payload.seconds, 1500);
+  assert.ok(applied[0].payload.deadlineUnixSeconds > 0, "the phase deadline is absolute");
+  assert.equal(h.timer.running, true, "the countdown started");
+  assert.equal(h.timer.sessionId, "session-a");
+  assert.equal(
+    h.timer.ownedSessionId,
+    "session-a",
+    "the phase may stop only the block it created",
+  );
+  assert.equal(
+    Math.floor(h.timer.deadline / 1000),
+    applied[0].payload.deadlineUnixSeconds,
+    "the countdown ends with the block, not after the prompt",
+  );
+});
+
+test("a double click starts one block and keeps its timer running", async () => {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const h = focusHarness({ hold: gate });
+
+  const first = h.ui.startTimer();
+  // The second click arrives while the elevation prompt is still open.
+  const second = h.ui.startTimer();
+  release();
+  await Promise.all([first, second]);
+
+  assert.equal(h.applied().length, 1, "the second click must not start a second request");
+  assert.equal(h.timer.running, true, "the first click's timer survives the second click");
+  assert.equal(h.timer.ownedSessionId, "session-a");
+});
+
+test("Reset during the elevation prompt starts no timer and claims no block", async () => {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const h = focusHarness({ hold: gate });
+
+  const started = h.ui.startTimer();
+  // Reset arrives before the prompt is answered. It must abandon this start.
+  const reset = h.ui.resetTimer();
+  release();
+  await Promise.all([started, reset]);
+
+  assert.equal(h.applied().length, 1);
+  assert.equal(h.timer.running, false, "a cancelled start never begins a countdown");
+  assert.equal(h.timer.ownedSessionId, null, "the stale reply claims no block");
+  assert.equal(h.timer.remaining, h.timer.total);
+});
+
+test("pause and resume keep the block deadline they started with", async () => {
+  const h = focusHarness();
+  await h.ui.startTimer();
+  const blockDeadline = h.applied()[0].payload.deadlineUnixSeconds * 1000;
+
+  h.ui.pauseTimer();
+  assert.equal(h.timer.running, false);
+  assert.ok(h.timer.remaining > 0 && h.timer.remaining <= 1500);
+
+  h.ui.resumeTimer();
+  assert.equal(h.timer.running, true);
+  assert.ok(
+    Math.abs(h.timer.deadline - blockDeadline) <= 1000,
+    "resuming rebuilds the countdown from its remaining time, within one second of the block deadline",
+  );
+  assert.equal(h.applied().length, 1, "pausing never arms a second block");
+  assert.equal(h.cleared().length, 0, "pausing never lifts the block");
+});
+
+test("Reset stops the block the focus phase created", async () => {
+  const h = focusHarness();
+  await h.ui.startTimer();
+  await h.ui.resetTimer();
+
+  assert.equal(h.cleared().length, 1, "the owned block is cleared once");
+  assert.equal(h.cleared()[0].payload.sessionId, "session-a");
+  assert.equal(h.cleared()[0].payload.keystrokes, 0);
+  assert.equal(h.timer.running, false);
+  assert.equal(h.timer.ownedSessionId, null);
+  assert.equal(h.block.active, false, "the block really is gone");
+});
+
+test("a scheduled window that expires during authorisation starts nothing", async () => {
+  const { clock, ClockDate } = movableClock(new Date(2026, 5, 1, 10, 0, 0).getTime());
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const h = focusHarness({ hold: gate, ClockDate, clockNow: () => clock.ms });
+
+  const schedule = {
+    id: "s1",
+    name: "Work",
+    days: [0], // Monday 1 June 2026
+    start: "09:00",
+    end: "11:00",
+    enabled: true,
+  };
+  h.state.schedules = [schedule];
+
+  const tick = h.ui.scheduleTick();
+  // The elevation prompt is open: the request exists but is not answered.
+  assert.equal(h.applied().length, 1, "the window asked for one block");
+  const window = h.ui.activeWindow(schedule, new Date(clock.ms));
+  const key = h.ui.windowKey(schedule, window);
+
+  // The window ends while the prompt is still open.
+  clock.ms = new Date(2026, 5, 1, 11, 5, 0).getTime();
+  release();
+  await tick;
+
+  assert.match(
+    String(h.block.lastError),
+    /already in the past/,
+    "the refused request is reported, not hidden",
+  );
+  assert.equal(h.block.active, false, "no block survives the expired window");
+  assert.equal(h.timer.ownedSessionId, null, "the schedule claims no session");
+  assert.equal(h.cleared().length, 0, "nothing was started, so nothing is lifted");
+  assert.equal(
+    h.appliedWindows.has(key),
+    false,
+    "an expired window is not recorded as applied",
+  );
+});
+
+test("stopping during a scheduled window cancels that window", async () => {
+  const h = focusHarness();
+  h.block.active = true;
+  h.block.sessionId = "manual-session";
+
+  const pad = (value) => String(value).padStart(2, "0");
+  const clock = (ms) => {
+    const date = new Date(ms);
+    return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  };
+  const now = Date.now();
+  const schedule = {
+    id: "s1",
+    name: "Work",
+    days: [0, 1, 2, 3, 4, 5, 6],
+    start: clock(now - 60_000),
+    end: clock(now + 60_000),
+    enabled: true,
+  };
+  h.state.schedules = [schedule];
+  const window = h.ui.activeWindow(schedule, new Date());
+  assert.ok(window, "the test window covers the current minute");
+
+  await h.ui.liftBlock(0);
+
+  const key = h.ui.windowKey(schedule, window);
+  assert.ok(
+    h.state.dismissed.includes(key),
+    "stopping during the window records it as cancelled",
+  );
+  const before = h.applied().length;
+  await h.ui.scheduleTick();
+  assert.equal(
+    h.applied().length,
+    before,
+    "a cancelled window is not started again by the next schedule tick",
+  );
 });

@@ -603,15 +603,46 @@ readiness), 13 (interrupted commit, one stage), 14 (startup reconciliation),
 15 (missing metadata), 16 (corrupted state), 18 (external hosts edits during
 rollback), 19 (state deletion failure), 20 (backup retention), 21/22 (JS deadline
 conversion and payload), 27 (overnight), 28 (DST), 32 (session-bound atomic
-disarm), 37 (repair backup without unmanaged blocking), 39 (HTTP headers).
+disarm), 37 (repair backup without unmanaged blocking), 39 (HTTP headers),
+12 (simultaneous replacements), 23 (reset during the authorisation prompt),
+25 (cancellation before the watcher confirms), 26 (dismissed schedule window),
+24 (a schedule window that ends while authorisation is pending), 33 (malformed
+privileged args), 29–31 (overlap, double click, whole Pomodoro cycle) — see 7.4
+for those flows.
 
-Not covered: 12 (concurrent replacements), 17 (legacy migration under
-elevation), 23–26 (delayed authorisation, expired schedule, cancellation,
-dismissal), 29–31 (overlap, concurrent frontend calls, Pomodoro), 33 (malformed
-privileged args), 34–36 (concurrent domain changes, temp/lock safety, symlink
-safety), 38 (full metadata round-trip), 40 (request deadline),
-41 (bounded concurrency), 42–44 (crash/reboot/upgrade recovery), 45 (full
-isolation).
+Not covered: 17 (legacy migration under elevation),
+34–36 (concurrent domain changes, temp/lock safety, symlink safety),
+38 (full metadata round-trip), 40 (request deadline), 41 (bounded concurrency),
+42–44 (crash/reboot/upgrade recovery), 45 (full isolation).
+
+### 7.4 Wider user flows (phase 6.5) — PARTIALLY VERIFIED
+
+Added tests for the user journeys that the lifecycle suite did not reach:
+
+| Test | Flow |
+| --- | --- |
+| `a focus start blocks once and owns the session it created` | Start: one request, an absolute deadline shared with the countdown, ownership recorded |
+| `a double click starts one block and keeps its timer running` | Concurrent frontend calls: the second click neither starts a second elevation nor cancels the first timer |
+| `Reset during the elevation prompt starts no timer and claims no block` | Delayed authorisation: a reply that arrives after Reset is discarded |
+| `pause and resume keep the block deadline they started with` | Pomodoro pause/resume never re-arms or lifts the block; resume stays within one second of the block deadline |
+| `Reset stops the block the focus phase created` | Cancellation: Reset clears exactly the owned session, then returns to idle |
+| `stopping during a scheduled window cancels that window` | Dismissal: Stop records the window as cancelled and the next schedule tick does not restart it |
+| `cancelling_before_the_watcher_confirms_leaves_nothing_to_recover` | Rust: cancel during authorisation restores the hosts file, removes the session and journal, and does not block the next start |
+| `simultaneous_replacements_leave_one_consistent_session` | Rust: two replacements released together leave one session, one block and one saved list |
+| `a scheduled window that expires during authorisation starts nothing` | Frontend: the window ends while the prompt is open, so the refusal is shown, no timer starts and the window is not recorded as applied |
+| `a_window_deadline_that_expires_while_the_lock_is_held_is_refused` | Rust: the deadline is re-checked after the lock is taken; an expired window arms nothing and leaves the hosts file untouched |
+| `apply_rejects_*` / `clear_rejects_*` (7 tests) | Malformed elevated-helper arguments: wrong argument counts, bad length, empty domain-list path, unknown mode, bad deadline and bad keystroke count are refused before any state is read or written |
+
+The frontend tests run the real `app.js` in a `vm` context with a mock Tauri
+bridge; they do not open a window and do not run real elevation. The dismissal
+test builds a window around the current minute; the expiry test uses a movable
+clock so time passes while the request is pending. The Rust tests use the
+sandboxed hosts file and state directory.
+
+Results (Linux x86_64): `node --test desktop/ui/app.test.js` 27 passed, 0
+failed; `cargo test --locked --features test-overrides --test lifecycle` 87
+passed, 0 failed; `cargo test` in `desktop/src-tauri` 7 passed, 0 failed;
+`cargo fmt --all -- --check` exit 0.
 
 ---
 
@@ -795,7 +826,7 @@ than the algorithm itself. This section records the corrections.
 | 6.4 | DNS flush resolved executables through `PATH`, no timeout | P1 | PARTIALLY FIXED |
 | 6.5 | Conflict-aware rollback used `strip_block_lenient` | P1 | FIXED AND VERIFIED |
 | 6.6 | Full metadata round-trip documentation | P1 | PARTIALLY FIXED (unchanged) |
-| 7.1–7.4 | Frontend/Pomodoro session ownership policy | P1 | IMPLEMENTED (session sync added; no tests yet) |
+| 7.1–7.4 | Frontend/Pomodoro session ownership policy | P1 | PARTIALLY VERIFIED (function-level flow tests added; no real-GUI test) |
 | 8.1–8.4 | Test-infrastructure isolation | P1 | PARTIALLY FIXED |
 | 9.1–9.6 | Packaging/CI hardening | P2 | PARTIALLY FIXED (SHA pinning, cargo-deny, cargo-audit added) |
 | 10 | Mandatory verification and report accuracy | — | FIXED AND VERIFIED |
@@ -937,10 +968,11 @@ crashes rustc on this host), from the repository root.
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo check --locked --all-targets --features test-overrides` | exit 0, 0 warnings |
 | `cargo clippy --locked --all-targets --features test-overrides -- -D warnings` | exit 0 |
-| `cargo test --locked --features test-overrides` | exit 0 — **30 unit + 7 domain + 51 lifecycle = 88 tests**, 0 failed (the 37 pre-audit lifecycle tests are all preserved) |
+| `cargo test --locked --features test-overrides` | exit 0 — **30 unit + 7 domain + 87 lifecycle = 124 tests**, 0 failed (the 37 pre-audit lifecycle tests are all preserved) |
+| `cargo test` in `desktop/src-tauri` | exit 0 — 7 helper-argument tests, 0 failed |
 | `cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml` | exit 0, 0 warnings |
 | `node --check desktop/ui/app.js` | exit 0 |
-| `node --test desktop/ui/app.test.js` | exit 0 — 8 tests, 0 failed |
+| `node --test desktop/ui/app.test.js` | exit 0 — 27 tests, 0 failed |
 | `bash -n PKGBUILD` | exit 0 |
 | `python3 -c "xml.etree.ElementTree.parse('packaging/com.ekaksh.blocker-resume.plist')"` | exit 0 |
 | `systemd-analyze verify packaging/blocker-resume.service` | unit parses; reports `/usr/bin/blocker` missing on this host (not installed here) |
